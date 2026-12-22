@@ -4,23 +4,25 @@
 #
 # `ask` says what the core wants from the bus, which depends only on its state. `step` gets the answer. A request stays
 # the same until it is answered, except that a request for code can be given up.
+#
+# The kernel starts or continues a WebAssembly program with the instruction `enter`, which goes on until the program needs
+# the kernel. `program.muru` has what happens meanwhile.
 
+import "program.muru"
 import "short.muru"
+import "unit.muru"
 
 type Word = Word(on : bool, place : i64, data : i64)
-type Unit = Unit(phase : i32, left : i32, high : i64, low : i64)
 type Control = Control(on : bool, before : bool, enabled : i32, vector : i64, back : i64, cause : i64, value : i64, scratch : i64)
 
 type State = State(
-  pc : i64, even : Word, odd : Word, unit : Unit, old : i64, storing : bool, waiting : bool, reserved : bool, place : i64,
-  control : Control, ticks : i64, done : i64)
+  pc : i64, even : Word, odd : Word, unit : unit.State, old : i64, storing : bool, waiting : bool, reserved : bool, place : i64,
+  control : Control, program : program.State, ticks : i64, done : i64)
 
 # `mask` has a bit for each of the 8 bytes. `code` is a request for instructions.
-type Request = Request(on : bool, code : bool, write : bool, address : i64, data : i64, mask : i32)
 type Answer = Answer(ready : bool, data : i64)
 type In = In(answer : Answer, timer : bool, software : bool, external : bool, time : i64)
-type Write = Write(on : bool, to : i32, value : i64)
-type Out = Out(regs : Write, asleep : bool)
+type Out = Out(regs : program.Write, stack : program.Write, cache : program.Write, tags : program.Write, asleep : bool)
 
 host regs : i32 -> i64 from "memory"
 
@@ -28,33 +30,71 @@ export begin : i64 -> State
 begin(pc) =
   none = Word(false, 0, 0)
   control = Control(false, false, 0, 0, 0, 0, 0, 0)
-  State(pc, none, none, Unit(0, 0, 0, 0), 0, false, false, false, 0, control, 0, 0)
+  State(pc, none, none, unit.none, 0, false, false, false, 0, control, program.begin, 0, 0)
 
-export ask : State -> Request
+export ask : State -> program.Ask
 ask(s) =
   l = look(s)
-  m = memory(s, l.code)
-  if l.have and m.on then m else fetch(s, l)
+  if enters(l) then program.ask(s.program, program.look(s.program))
+  else
+    m = memory(s, l.code)
+    if l.have and m.on then m else fetch(s, l)
+
+# Whether the instruction is `enter`. This is always asked first, so that a simulator can leave out the other half.
+enters(l) = l.have and l.code & 0x707f == 0x000b
 
 export step : (State, In) -> (State, Out)
 step(s, in) =
   l = look(s)
-  m = memory(s, l.code)
-  f = fetch(s, l)
-  own = l.have and m.on
-  filled = if f.on and not own and in.answer.ready then fill(s, f.address >>> 3, in.answer.data) else s
-  ready = own and in.answer.ready
   waiting = pending(in) & s.control.enabled
-  free = not s.waiting and not s.storing and s.unit.phase == 0
-  if s.control.on and waiting != 0 and free then
-    cause = if waiting & 0x800 != 0 then 11 else if waiting & 8 != 0 then 3 else 7
-    (trap(filled, (1 << 63) | cause, 0), Out(nothing, false))
-  else if l.have then
-    d = run(s, l, in, m, ready, waiting)
-    after(filled, l, d, m, ready, in.answer.data)
-  else (State(ticks = s.ticks + 1, ..filled), Out(nothing, false))
+  between = not s.waiting and not s.storing and s.unit.phase == 0
+  inside = enters(l)
+  now = program.look(s.program)
+  # Both modes use the same part to multiply and divide.
+  long = if inside then program.works(s.program, now) else l.have and is_long(l.code)
+  work = if inside then program.work(now) else work(l.code)
+  value = if long then unit.result(s.unit, work) else 0
+  worked = if long then unit.next(s.unit, work) else unit.none
+  if inside then within(s, l, in, waiting, between and program.between(s.program), value, worked)
+  else
+    m = memory(s, l.code)
+    f = fetch(s, l)
+    own = l.have and m.on
+    filled = if f.on and not own and in.answer.ready then fill(s, f.address >>> 3, in.answer.data) else s
+    ready = own and in.answer.ready
+    if s.control.on and waiting != 0 and between then (trap(filled, interrupt(waiting), 0), quiet)
+    else if l.have then
+      d = run(s, l, in, m, ready, waiting, value)
+      after(filled, l, d, m, ready, in.answer.data, worked)
+    else (State(ticks = s.ticks + 1, ..filled), quiet)
 
-nothing = Write(false, 0, 0)
+interrupt(waiting) = (1 << 63) | (if waiting & 0x800 != 0 then 11 else if waiting & 8 != 0 then 3 else 7)
+
+# A tick of a program. An interrupt goes to the kernel as always, or ends `enter` if the kernel doesn't want it like that.
+within(s, l, in, waiting, between, value, worked) =
+  if waiting != 0 and between then
+    if s.control.on then (trap(s, interrupt(waiting), 0), quiet) else (left(s, l), answers(l, 0, nothing, nothing, nothing))
+  else
+    now = program.look(s.program)
+    ready = in.answer.ready
+    (p, o) = program.step(s.program, now, ready, in.answer.data, s.unit.phase == 2, value)
+    f = program.fetched(s.program, now, ready, in.answer.data)
+    asks = program.ask(s.program, now)
+    ran = State(
+      program = p,
+      unit = worked,
+      waiting = asks.on and not ready,
+      ticks = s.ticks + 1,
+      ..s)
+    if o.exits then (left(ran, l), answers(l, i64(o.cause) | (zeros(i64(o.about)) << 8), o.stack, f.code, f.tag))
+    else (ran, Out(nothing, o.stack, f.code, f.tag, false))
+
+# The kernel goes on after `enter`, which gives it the cause.
+left(s, l) = State(pc = s.pc + l.size, done = s.done + 1, ..s)
+answers(l, cause, stack, code, tag) = Out(program.Write(to(l.code) != 0, to(l.code), cause), stack, code, tag, false)
+
+nothing = program.Write(false, 0, 0)
+quiet = Out(nothing, nothing, nothing, nothing, false)
 
 pending(in) = (if in.timer then 0x80 else 0) | (if in.software then 8 else 0) | (if in.external then 0x800 else 0)
 
@@ -85,7 +125,7 @@ look(s) =
   next = if first.on then place + 1 else place
   Look(have, next, if short then short.expand(low & 0xffff) else code, if short then 2 else 4)
 
-fetch(s, l) = Request(not held(s, l.next).on, true, false, l.next << 3, 0, 0)
+fetch(s, l) = program.Ask(not held(s, l.next).on, true, false, l.next << 3, 0, 0)
 
 # The parts of an instruction
 
@@ -127,13 +167,14 @@ memory(s, code) =
   value = second(code)
   atomic = code >>> 27
   match kind(code)
-    0 -> Request(good and what(code) != 7, false, false, at, 0, 0)
+    2 if what(code) == 1 -> program.ask_flush(s.program)
+    0 -> program.Ask(good and what(code) != 7, false, false, at, 0, 0)
     8 -> store(good and what(code) < 4, at, value, size)
-    11 if not good or not is_atomic(code) -> Request(false, false, false, at, 0, 0)
+    11 if not good or not is_atomic(code) -> program.Ask(false, false, false, at, 0, 0)
     11 if atomic == 3 -> store(s.reserved and s.place == at, at, value, size)
     11 if s.storing -> store(true, at, combine(atomic, size, s.old, value), size)
-    11 -> Request(true, false, false, at, 0, 0)
-    _ -> Request(false, false, false, at, 0, 0)
+    11 -> program.Ask(true, false, false, at, 0, 0)
+    _ -> program.Ask(false, false, false, at, 0, 0)
 
 store(on, at, value, size) =
   by = i32(at) & 7
@@ -142,7 +183,7 @@ store(on, at, value, size) =
     1 -> 3
     2 -> 15
     _ -> 255)
-  Request(on, false, true, at, value << i64(by * 8), (bytes << by) & 255)
+  program.Ask(on, false, true, at, value << i64(by * 8), (bytes << by) & 255)
 
 loaded(code, at, data) =
   n = data >>> i64((i32(at) & 7) * 8)
@@ -196,54 +237,11 @@ alu_word(op, other, a, b) =
     1 -> a << b
     _ -> if other then a >> b else a >>> b)
 
-# Multiplying takes two ticks, and dividing one for each bit of the first number, and two more. Both work on numbers
-# without a sign, and put the sign on at the end.
+# What an instruction wants from the part that multiplies and divides
+is_long(code) = code & 3 == 3 and (kind(code) == 12 or kind(code) == 14) and high(code) == 1
 
-type Factors = Factors(a : i64, b : i64, minus_a : bool, minus_b : bool)
-
-factors(code) =
-  op = what(code)
-  short = kind(code) == 14
-  signs = if op < 4 then op != 3 else op & 1 == 0
-  a = extend(first(code), short, signs)
-  b = extend(second(code), short, signs)
-  minus_a = signs and a < 0
-  minus_b = signs and op != 2 and b < 0
-  Factors(if minus_a then -a else a, if minus_b then -b else b, minus_a, minus_b)
-
-extend(n, short, signs) = if short then (if signs then word(n) else zeros(n)) else n
-
-calculate(u, code) =
-  f = factors(code)
-  match u.phase
-    0 if what(code) < 4 -> multiply(f.a, f.b)
-    0 ->
-      skip = leading_zeros(f.a)
-      Unit(if f.a == 0 then 2 else 1, 64 - i32(skip), 0, f.a << skip)
-    1 ->
-      rest = (u.high << 1) | (u.low >>> 63)
-      fits = u.high < 0 or not below(rest, f.b)
-      left = (u.left - 1) & 127
-      Unit(if left == 0 then 2 else 1, left, if fits then rest - f.b else rest, (u.low << 1) | (if fits then 1 else 0))
-    _ -> Unit(0, 0, 0, 0)
-
-multiply(a, b) =
-  low = zeros(a) * zeros(b)
-  one = (a >>> 32) * zeros(b)
-  two = zeros(a) * (b >>> 32)
-  middle = (low >>> 32) + zeros(one) + zeros(two)
-  Unit(2, 0, (a >>> 32) * (b >>> 32) + (one >>> 32) + (two >>> 32) + (middle >>> 32), (middle << 32) | zeros(low))
-
-calculated(u, code) =
-  f = factors(code)
-  op = what(code)
-  minus = f.minus_a != f.minus_b
-  n = (match op
-    0 -> if minus then -u.low else u.low
-    1 | 2 | 3 -> if minus then (if u.low == 0 then -u.high else u.high ^ -1) else u.high
-    4 | 5 -> if f.b == 0 then -1 else if minus then -u.low else u.low
-    _ -> if f.minus_a then -u.high else u.high)
-  if kind(code) == 14 then word(n) else n
+work(code) =
+  unit.Work(what(code), kind(code) == 14, first(code), second(code))
 
 # Control registers
 
@@ -262,13 +260,13 @@ read_control(s, in, n) =
     0xb00 | 0xc00 -> s.ticks
     0xb02 | 0xc02 -> s.done
     0xc01 -> in.time
-    _ -> 0
+    _ -> program.register(s.program, n)
 
 has_control(n) =
   match n
     0x300 | 0x301 | 0x304 | 0x305 | 0x340 | 0x341 | 0x342 | 0x343 | 0x344 -> true
     0xb00 | 0xb02 | 0xc00 | 0xc01 | 0xc02 | 0xf11 | 0xf12 | 0xf13 | 0xf14 | 0xf15 -> true
-    _ -> false
+    _ -> program.has_register(n)
 
 write_control(s, n, v) =
   c = s.control
@@ -282,12 +280,12 @@ write_control(s, n, v) =
     0x343 -> State(control = Control(value = v, ..c), ..s)
     0xb00 -> State(ticks = v, ..s)
     0xb02 -> State(done = v, ..s)
-    _ -> s
+    _ -> State(program = program.set_register(s.program, n, v), ..s)
 
 # What an instruction does. If it isn't `done`, it goes on in the next tick. `cause` is -1 if there is no error.
 type Did = Did(done : bool, pc : i64, writes : bool, value : i64, cause : i64, about : i64)
 
-run(s, l, in, m, ready, waiting) =
+run(s, l, in, m, ready, waiting, product) =
   code = l.code
   op = what(code)
   a = first(code)
@@ -302,6 +300,7 @@ run(s, l, in, m, ready, waiting) =
     0 if op == 7 -> bad
     0 if m.on -> Did(ready, next, true, loaded(code, m.address, in.answer.data), -1, 0)
     0 -> fails(4, m.address)
+    2 if op == 1 -> Did(s.program.low == s.program.sp, next, false, 0, -1, 0)
     3 if op < 2 -> goes(next)
     4 if shifts -> gives(next, alu(op, op == 5 and code & 0x40000000 != 0, a, near(code)))
     5 -> gives(next, s.pc + upper(code))
@@ -315,10 +314,10 @@ run(s, l, in, m, ready, waiting) =
     11 if code >>> 27 == 2 -> Did(ready, next, true, loaded(code, m.address, in.answer.data), -1, 0)
     11 if code >>> 27 == 3 -> Did(ready or not m.on, next, true, if m.on then 0 else 1, -1, 0)
     11 -> Did(ready and s.storing, next, true, if op == 2 then word(s.old) else s.old, -1, 0)
-    12 if high(code) == 1 -> Did(s.unit.phase == 2, next, true, calculated(s.unit, code), -1, 0)
+    12 if high(code) == 1 -> Did(s.unit.phase == 2, next, true, product, -1, 0)
     12 if plain -> gives(next, alu(op, high(code) == 32, a, b))
     13 -> gives(next, upper(code))
-    14 if high(code) == 1 and (op == 0 or op > 3) -> Did(s.unit.phase == 2, next, true, calculated(s.unit, code), -1, 0)
+    14 if high(code) == 1 and (op == 0 or op > 3) -> Did(s.unit.phase == 2, next, true, product, -1, 0)
     14 if plain and (op == 0 or op == 1 or op == 5) -> gives(next, alu_word(op, high(code) == 32, i32(a), i32(b)))
     24 if op != 2 and op != 3 -> goes(if jumps(op, a, b) then s.pc + near_branch(code) else next)
     25 if op == 0 -> Did(true, (a + near(code)) & -2, true, next, -1, 0)
@@ -349,27 +348,31 @@ allowed(code) =
 writes_control(code) = what(code) & 3 == 1 or (code >> 15) & 31 != 0
 
 # The state after a tick of an instruction
-after(s, l, d, m, ready, data) =
+after(s, l, d, m, ready, data, worked) =
   code = l.code
   k = kind(code)
   timed = State(ticks = s.ticks + 1, waiting = m.on and not ready, ..s)
-  if d.cause != -1 then (trap(timed, d.cause, d.about), Out(nothing, false))
+  if d.cause != -1 then (trap(timed, d.cause, d.about), quiet)
+  else if k == 2 and what(code) == 1 and not d.done then
+    (State(program = program.flush(s.program, ready), ..timed), quiet)
   else if d.done then
-    moved = State(pc = d.pc, done = s.done + 1, storing = false, unit = Unit(0, 0, 0, 0), ..timed)
-    out = Out(Write(d.writes and to(code) != 0, to(code), d.value), false)
-    (finish(moved, code, k, m), out)
-  else if (k == 12 or k == 14) and high(code) == 1 then
-    (State(unit = calculate(s.unit, code), ..timed), Out(nothing, false))
+    moved = State(pc = d.pc, done = s.done + 1, storing = false, unit = unit.none, ..timed)
+    regs = program.Write(d.writes and to(code) != 0, to(code), d.value)
+    n = (code >> 20) & 0xfff
+    push = if k == 28 and what(code) == 1 then program.pushed(s.program, n, first(code)) else nothing
+    (finish(moved, code, k, m), Out(regs, push, nothing, nothing, false))
+  else if is_long(code) then
+    (State(unit = worked, ..timed), quiet)
   else if k == 11 and ready then
-    (State(old = loaded(code, m.address, data), storing = true, ..timed), Out(nothing, false))
-  else (timed, Out(nothing, k == 28))
+    (State(old = loaded(code, m.address, data), storing = true, ..timed), quiet)
+  else (timed, Out(nothing, nothing, nothing, nothing, k == 28))
 
 # What instructions change besides a register and the place in the code
 finish(s, code, k, m) =
   c = s.control
   n = (code >> 20) & 0xfff
   match k
-    3 if what(code) == 1 -> State(even = Word(on = false, ..s.even), odd = Word(on = false, ..s.odd), ..s)
+    3 if what(code) == 1 -> State(even = Word(on = false, ..s.even), odd = Word(on = false, ..s.odd), program = program.forget(s.program), ..s)
     11 if code >>> 27 == 2 -> State(reserved = true, place = m.address, ..s)
     11 -> State(reserved = false, ..s)
     28 if code == 0x30200073 -> State(control = Control(on = c.before, before = true, ..c), ..s)
@@ -388,4 +391,4 @@ read_plain(s, n) = read_control(s, In(Answer(false, 0), false, false, false, 0),
 trap(s, cause, about) =
   c = s.control
   control = Control(on = false, before = c.on, back = s.pc, cause = cause, value = about, ..c)
-  State(pc = c.vector, control = control, ticks = s.ticks + 1, storing = false, waiting = false, reserved = false, unit = Unit(0, 0, 0, 0), ..s)
+  State(pc = c.vector, control = control, ticks = s.ticks + 1, storing = false, waiting = false, reserved = false, unit = unit.none, ..s)

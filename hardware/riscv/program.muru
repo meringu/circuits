@@ -1,0 +1,535 @@
+# WebAssembly as user mode. The instruction `enter` of the kernel runs steps of a program until the kernel has to do
+# something. `docs/design.md` describes the code, which the kernel has prepared from a module: each step is one or more
+# units of 16 bits, with the numbers of WebAssembly for the steps, and with places in the code instead of labels.
+#
+# Locals, links and values are in one stack. `stack` holds the last 1024 items of it, from `low` on, and the others
+# are in memory. In one tick, a step can take its values from the two `local.get` or constants before it, and give its
+# result to the `local.set` or the branch after it.
+
+import "unit.muru"
+
+# `phase` is 0 before each step. `count` and `held` are for steps that take several ticks. `turn` changes when the code
+# does, so that nothing of the old code is found in the cache. `most` is the length of the stack, and `entries` that of
+# the table.
+type State = State(
+  pc : i32, fp : i32, sp : i32, low : i32, phase : i32, count : i64, held : i64, turn : i32, code : i64, memory : i64,
+  size : i64, stack : i64, most : i32, globals : i64, table : i64, entries : i32)
+
+# The same as in the processor
+type Ask = Ask(on : bool, code : bool, write : bool, address : i64, data : i64, mask : i32)
+type Write = Write(on : bool, to : i32, value : i64)
+type Out = Out(stack : Write, exits : bool, cause : i32, about : i32)
+
+host stack : i32 -> i64 from "memory"
+host cache : i32 -> i64 from "memory"
+host tags : i32 -> i64 from "memory"
+
+export begin : State
+begin = State(0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0)
+
+slot(n) = stack(n & 1023)
+
+zeros(n) = n & 0xffffffff
+word(n) = i64(i32(n))
+below(a, b) = (a ^ (1 << 63)) < (b ^ (1 << 63))
+bit(on) = if on then 1 else 0
+
+nothing = Write(false, 0, 0)
+
+# What the kernel sees as control registers
+
+export register : (State, i32) -> i64
+register(p, n) =
+  match n
+    0x7c0 -> p.code
+    0x7c1 -> p.memory
+    0x7c2 -> p.size
+    0x7c3 -> p.stack
+    0x7c4 -> zeros(i64(p.most))
+    0x7c5 -> p.globals
+    0x7c6 -> p.table
+    0x7c7 -> zeros(i64(p.entries))
+    0x7c8 -> zeros(i64(p.pc))
+    0x7c9 -> zeros(i64(p.fp))
+    0x7ca -> zeros(i64(p.sp))
+    _ if n >>> 4 == 0x7d -> slot(p.sp + (n & 15))
+    _ -> 0
+
+export has_register : i32 -> bool
+has_register(n) = n >>> 4 == 0x7d or (n >= 0x7c0 and n < 0x7cc)
+
+# 0x7cb puts a value on the stack.
+export set_register : (State, i32, i64) -> State
+set_register(p, n, v) =
+  match n
+    0x7c0 -> State(code = v & -8, turn = p.turn + 1, ..p)
+    0x7c1 -> State(memory = v & -8, ..p)
+    0x7c2 -> State(size = v & 0x1ffffffff, ..p)
+    0x7c3 -> State(stack = v & -8, ..p)
+    0x7c4 -> State(most = i32(v), ..p)
+    0x7c5 -> State(globals = v & -8, ..p)
+    0x7c6 -> State(table = v & -8, ..p)
+    0x7c7 -> State(entries = i32(v), ..p)
+    0x7c8 -> State(pc = i32(v), ..p)
+    0x7c9 -> State(fp = i32(v), ..p)
+    0x7ca -> State(sp = i32(v), low = i32(v), ..p)
+    0x7cb -> State(sp = p.sp + 1, ..p)
+    _ -> p
+
+export pushed : (State, i32, i64) -> Write
+pushed(p, n, v) = Write(n == 0x7cb, p.sp & 1023, v)
+
+export forget : State -> State
+forget(p) = State(turn = p.turn + 1, ..p)
+
+# The code. The cache has 2048 words of 8 bytes. A step sees the word with its first unit, and the next one.
+
+tag(p, place) = (i64(p.turn) << 32) | i64(place >>> 11)
+
+have(p, place) = tags(place & 2047) == tag(p, place)
+
+type Units = Units(a : i64, b : i64)
+
+window(p) =
+  place = p.pc >>> 2
+  by = i64(p.pc & 3) * 16
+  a = cache(place & 2047)
+  b = cache((place + 1) & 2047)
+  if by == 0 then Units(a, b) else Units((a >>> by) | (b << (64 - by)), b >>> by)
+
+# What follows so many units, of which there can be 1 to 3
+after(u, n) =
+  by = i64(n) * 16
+  Units((u.a >>> by) | (u.b << (64 - by)), u.b >>> by)
+
+# A step, its number, and how many units it has
+type Part = Part(op : i32, n : i32, size : i32)
+
+part(u) =
+  op = i32(u.a) & 255
+  small = (i32(u.a) >>> 8) & 255
+  long = i32(u.a >>> 16)
+  match op
+    0x01 -> Part(small, long, 3)
+    0x43 -> Part(0x41, long, 3)
+    0x41 | 0x42 -> Part(op, (small << 24) >> 24, 1)
+    _ -> Part(op, small, length(op))
+
+length(op) =
+  match op
+    0x02 | 0x10 -> 4
+    0x04 | 0x05 | 0x0d | 0x0f | 0x11 -> 2
+    0x0c -> 2
+    0x12 | 0x44 -> 5
+    _ -> 1
+
+# Steps that only put something on the stack, and can be done together with the next one
+gives_only(op) = op == 0x20 or op == 0x41 or op == 0x42
+
+is_load(op) = op >= 0x28 and op <= 0x35
+is_store(op) = op >= 0x36 and op <= 0x3e
+is_number(op) = op >= 0x45
+
+# How many values a step takes from the stack, from a table with two bits for each step. `return` can take more than one,
+# but not together with a step before it.
+takes(d) =
+  low = (match d.op >>> 6
+    0 -> 0x003fff160c0260d0
+    1 -> 0x0e00038000010020
+    2 -> 0xffffff8000000000
+    _ -> 0xffffffffffffffff)
+  high = (match d.op >>> 6
+    0 -> 0x7fc00000080000c0
+    1 -> 0xf1fffc7ffffeffc0
+    2 -> 0x0000007fffffffff
+    _ -> 0x0000000000000000)
+  if d.op == 0x0f then (if d.n == 1 then 1 else 0) else (i32(low >>> i64(d.op)) & 1) | ((i32(high >>> i64(d.op)) & 1) << 1)
+
+# Multiplying and dividing, which is `op - 0x6c` for 32 bits and `op - 0x7e` for 64
+is_long(op) = (op >= 0x6c and op <= 0x70) or (op >= 0x7e and op <= 0x82)
+
+# Everything about the step to do, which depends only on the state. `units` starts with it, and `under` is the stack without
+# what it takes. `x`, `y` and `z` are its values, of which `z` is the last. If `set` is on, the result goes to `to`. A
+# branch, which can use the result of the step, is at `at` and starts `jump`.
+type Look = Look(
+  have : bool, main : Part, units : Units, next : i32, under : i32, x : i64, y : i64, z : i64, set : bool, to : i32,
+  branch : i32, at : i32, jump : i64)
+
+export look : State -> Look
+look(p) =
+  place = p.pc >>> 2
+  w = window(p)
+  room = 8 - (p.pc & 3)
+  a = part(w)
+  wb = after(w, a.size)
+  b = part(wb)
+  wc = after(wb, b.size)
+  c = part(wc)
+  first = gives_only(a.op)
+  second = first and gives_only(b.op)
+  two = second and takes(c) >= 2 and not alone(c.op) and a.size + b.size + c.size <= room
+  one = first and not second and takes(b) >= 1 and not alone(b.op) and a.size + b.size <= room
+  before = if two then 2 else if one then 1 else 0
+  main = if two then c else if one then b else a
+  units = if two then wc else if one then wb else w
+  skipped = if two then a.size + b.size else if one then a.size else 0
+  size = skipped + main.size
+  wd = after(units, main.size)
+  d = part(wd)
+  fits = size + d.size <= room
+  number = is_number(main.op)
+  set = fits and d.op == 0x21 and (number or main.op == 0x1b or main.op == 0x23 or is_load(main.op))
+  branch = fits and number and not is_long(main.op) and (d.op == 0x04 or d.op == 0x0d)
+  y_place = if two then p.fp + a.n else if one then p.sp - 1 else p.sp - 2
+  Look(
+    have = have(p, place) and have(p, place + 1),
+    main = main,
+    units = units,
+    next = p.pc + size + (if set or branch then d.size else 0),
+    under = p.sp - (takes(main) - before),
+    x = slot(p.sp - (3 - before)),
+    y = if two and a.op != 0x20 then constant(a) else slot(y_place),
+    z = if two then given(p, b) else if one then given(p, a) else slot(p.sp - 1),
+    set = set,
+    to = p.fp + d.n,
+    branch = if branch then d.op else main.op,
+    at = p.pc + (if branch then size else skipped),
+    jump = if branch then wd.a else units.a)
+
+# These take their values only from the stack.
+alone(op) = op == 0x06 or op == 0x07 or op == 0x22
+
+constant(d) = if d.op == 0x42 then i64(d.n) else zeros(i64(d.n))
+given(p, d) = if d.op == 0x20 then slot(p.fp + d.n) else constant(d)
+
+short(u, n) = i32(u.a >>> i64(n * 16)) & 0xffff
+
+# Where the link of a call goes: after the locals of the function. For an indirect call, the table says it, in `held`.
+link(p, l) =
+  match l.main.op
+    0x10 -> l.under - l.main.n + short(l.units, 1)
+    0x11 -> l.under - l.main.n + i32(p.held >>> 48)
+    _ -> p.fp + short(l.units, 2)
+
+calls(p, l) = l.main.op == 0x10 or l.main.op == 0x12 or (l.main.op == 0x11 and p.phase == 1)
+
+# There has to be room in `stack` for what a step puts there, and the locals have to be in it, or what a call takes.
+full(p, l) = (if calls(p, l) then link(p, l) else p.sp) >= p.low + 1024
+lacks(p, l) = (if l.main.op == 0x10 or l.main.op == 0x11 then l.under - l.main.n else p.fp) < p.low
+too_deep(p, l) = calls(p, l) and link(p, l) >= p.most
+
+# Memory
+
+# Which bytes a load or store is about. `on` is false if some are outside of the memory.
+type Place = Place(on : bool, address : i64, size : i32)
+
+place(p, l) =
+  op = l.main.op
+  if op == 0x23 or op == 0x24 then Place(true, p.globals + zeros(i64(l.main.n)) * 8, 8)
+  else
+    size = bytes(op)
+    at = zeros(if is_load(op) then l.z else l.y) + zeros(i64(l.main.n))
+    Place(at + i64(size) <= p.size, p.memory + at, size)
+
+bytes(op) =
+  match op
+    0x29 | 0x37 -> 8
+    0x28 | 0x34 | 0x35 | 0x36 | 0x3e -> 4
+    0x2e | 0x2f | 0x32 | 0x33 | 0x3b | 0x3d -> 2
+    0x2c | 0x2d | 0x30 | 0x31 | 0x3a | 0x3c -> 1
+    _ -> 8
+
+extended(op, v) =
+  match op
+    0x28 | 0x35 -> zeros(v)
+    0x34 -> word(v)
+    0x2c -> zeros((v << 56) >> 56)
+    0x30 -> (v << 56) >> 56
+    0x2d | 0x31 -> v & 0xff
+    0x2e -> zeros((v << 48) >> 48)
+    0x32 -> (v << 48) >> 48
+    0x2f | 0x33 -> v & 0xffff
+    _ -> v
+
+# Copying and filling do up to 8 bytes at a time, none of which are in two words. `count` is how many are done. A copy to
+# a higher place starts at the end. The three values stay on the stack until all is done.
+type Piece = Piece(from : i64, to : i64, size : i32)
+
+piece(p, l) =
+  (to, from, all) = (zeros(l.x), zeros(l.y), zeros(l.z))
+  left = all - p.count
+  copies = l.main.op == 0x06
+  if copies and to > from then
+    (a, b) = (from + left, to + left)
+    size = least(left, least(((a - 1) & 7) + 1, ((b - 1) & 7) + 1))
+    Piece(a - size, b - size, i32(size))
+  else
+    (a, b) = (from + p.count, to + p.count)
+    size = least(left, least(if copies then 8 - (a & 7) else 8, 8 - (b & 7)))
+    Piece(a, b, i32(size))
+
+least(a, b) = if a < b then a else b
+
+none = Ask(false, false, false, 0, 0, 0)
+
+# A word, and which of its bytes, for so many bytes from an address on
+write_part(address, data, size) =
+  by = i32(address) & 7
+  Ask(true, false, true, address, data << i64(by * 8), (((1 << size) - 1) << by) & 255)
+
+# What the step wants from memory. An address in it is that of the first byte, except for the second half of a load or
+# store in two words.
+export ask : (State, Look) -> Ask
+ask(p, l) =
+  op = l.main.op
+  if not l.have then
+    n = p.pc >>> 2
+    Ask(true, true, false, p.code + (zeros(i64(if have(p, n) then n + 1 else n)) << 3), 0, 0)
+  else if too_deep(p, l) then none
+  else if full(p, l) then spill(p)
+  else if p.phase == 0 and lacks(p, l) then Ask(true, false, false, p.stack + (zeros(i64(p.low - 1)) << 3), 0, 0)
+  else if is_load(op) or op == 0x23 or is_store(op) or op == 0x24 then
+    at = place(p, l)
+    by = i32(at.address) & 7
+    second = (at.address & -8) + 8
+    if not at.on then none
+    else if is_load(op) or op == 0x23 then Ask(true, false, false, if p.phase == 1 then second else at.address, 0, 0)
+    else if p.phase == 1 then Ask(true, false, true, second, l.z >>> i64(64 - by * 8), (1 << (by + at.size - 8)) - 1)
+    else write_part(at.address, l.z, at.size)
+  else if (op == 0x06 or op == 0x07) and p.phase != 0 then
+    n = piece(p, l)
+    if op == 0x07 then write_part(p.memory + n.to, (l.y & 0xff) * 0x0101010101010101, n.size)
+    else if p.phase == 1 then Ask(true, false, false, p.memory + n.from, 0, 0)
+    else write_part(p.memory + n.to, p.held, n.size)
+  else if op == 0x11 and p.phase == 0 and not over(p, l) then
+    Ask(true, false, false, p.table + (zeros(l.z) << 3), 0, 0)
+  else none
+
+over(p, l) = not below(zeros(l.z), zeros(i64(p.entries)))
+
+spill(p) = Ask(true, false, true, p.stack + (zeros(i64(p.low)) << 3), slot(p.low), 255)
+
+# Another instruction of the kernel puts all that is in `stack` into memory.
+export ask_flush : State -> Ask
+ask_flush(p) = if p.low < p.sp then spill(p) else none
+
+export flush : (State, bool) -> State
+flush(p, ready) = if p.low < p.sp and ready then State(low = p.low + 1, ..p) else p
+
+# What comes from memory for a request for code goes into the cache.
+type Fetched = Fetched(code : Write, tag : Write)
+
+export fetched : (State, Look, bool, i64) -> Fetched
+fetched(p, l, ready, data) =
+  n = p.pc >>> 2
+  at = if have(p, n) then n + 1 else n
+  on = ready and not l.have
+  Fetched(Write(on, at & 2047, data), Write(on, at & 2047, tag(p, at)))
+
+# Arithmetic
+
+export work : Look -> unit.Work
+work(l) =
+  n = l.main.op - (if l.main.op < 0x79 then 0x6c else 0x7e)
+  unit.Work(if n == 0 then 0 else n + 3, l.main.op < 0x79, l.y, l.z)
+
+export works : (State, Look) -> bool
+works(p, l) = l.have and is_long(l.main.op) and not full(p, l) and not lacks(p, l) and wrong(l) == 0
+
+# Dividing by 0, or a result that is too large
+wrong(l) =
+  w = work(l)
+  if w.op < 4 then 0
+  else if w.b == 0 then 3
+  else if w.op == 4 and (if w.short then w.a == 0x80000000 and w.b == 0xffffffff else w.a == 1 << 63 and w.b == -1) then 4
+  else 0
+
+# An `i32` has zeros in the upper half.
+number(op, a, b) =
+  narrow = op < 0x50 or (op >= 0x67 and op < 0x79)
+  sa = if narrow then word(a) else a
+  sb = if narrow then word(b) else b
+  if op <= 0x5a then
+    n = if op == 0x45 or op == 0x50 then 10 else if narrow then op - 0x46 else op - 0x51
+    bit(match n
+      0 -> a == b
+      1 -> a != b
+      2 -> sa < sb
+      3 -> below(a, b)
+      4 -> sb < sa
+      5 -> below(b, a)
+      6 -> sa <= sb
+      7 -> not below(b, a)
+      8 -> sb <= sa
+      9 -> not below(a, b)
+      _ -> b == 0)
+  else if op >= 0xa7 then
+    match op
+      0xa7 -> zeros(b)
+      0xac -> word(b)
+      0xc0 -> zeros((b << 56) >> 56)
+      0xc1 -> zeros((b << 48) >> 48)
+      0xc2 -> (b << 56) >> 56
+      0xc3 -> (b << 48) >> 48
+      0xc4 -> word(b)
+      _ -> b
+  else
+    v = (match if narrow then op - 0x67 else op - 0x79
+      0 -> if narrow then leading_zeros(b) - 32 else leading_zeros(b)
+      1 -> if narrow then trailing_zeros(b | 0x100000000) else trailing_zeros(b)
+      2 -> popcount(b)
+      3 -> a + b
+      4 -> a - b
+      10 -> a & b
+      11 -> a | b
+      12 -> a ^ b
+      13 -> a << (if narrow then b & 31 else b)
+      14 -> sa >> (if narrow then b & 31 else b)
+      15 -> a >>> (if narrow then b & 31 else b)
+      16 -> if narrow then i64(rotate_left(i32(a), i32(b))) else rotate_left(a, b)
+      _ -> if narrow then i64(rotate_right(i32(a), i32(b))) else rotate_right(a, b))
+    if narrow then zeros(v) else v
+
+# One tick of the step. `done` and `value` are from the part that multiplies and divides.
+
+# A tick without an interrupt can only be left out before a step.
+export between : State -> bool
+between(p) = p.phase == 0
+
+export step : (State, Look, bool, i64, bool, i64) -> (State, Out)
+step(p, l, ready, data, done, value) =
+  op = l.main.op
+  if not l.have then stay(p)
+  else if too_deep(p, l) then exit(p, 9, 0)
+  else if full(p, l) then stay(if ready then State(low = p.low + 1, ..p) else p)
+  else if p.phase == 0 and lacks(p, l) then
+    if ready then (State(low = p.low - 1, ..p), Out(store(p.low - 1, data), false, 0, 0)) else stay(p)
+  else match op
+    _ if is_long(op) ->
+      if wrong(l) != 0 then exit(p, wrong(l), 0)
+      else if done then gives(p, l, if op < 0x79 then zeros(value) else value)
+      else stay(p)
+    _ if is_number(op) ->
+      v = number(op, l.y, l.z)
+      match l.branch
+        0x04 | 0x0d -> stay(if (v != 0) == (l.branch == 0x0d) then jump(p, l) else moved(p, l.next, l.under))
+        _ -> gives(p, l, v)
+    _ if is_load(op) or op == 0x23 -> load(p, l, ready, data)
+    0x20 -> gives(p, l, slot(p.fp + l.main.n))
+    0x41 | 0x42 -> gives(p, l, constant(l.main))
+    0x44 -> gives(p, l, (l.units.a >>> 16) | (l.units.b << 48))
+    0x1a -> goes(p, l)
+    0x21 -> (moved(p, l.next, l.under), Out(store(p.fp + l.main.n, l.z), false, 0, 0))
+    0x22 -> (moved(p, l.next, p.sp), Out(store(p.fp + l.main.n, l.z), false, 0, 0))
+    0x1b -> gives(p, l, if i32(l.z) != 0 then l.x else l.y)
+    0x3f -> gives(p, l, p.size >>> 16)
+    0x04 | 0x0d -> stay(if (i32(l.z) != 0) == (op == 0x0d) then jump(p, l) else moved(p, l.next, l.under))
+    0x0c -> stay(jump(p, l))
+    0x02 -> far(p, l)
+    0x0e ->
+      most = i32(l.units.a >>> 16)
+      n = if below(zeros(l.z), zeros(i64(most))) then i32(l.z) else most
+      stay(moved(p, l.at + 3 + n * 4, l.under))
+    0x10 -> enter(p, l, i32(l.units.a >>> 32))
+    0x11 -> indirect(p, l, ready, data)
+    0x12 -> replace(p, l)
+    0x0f -> back(p, l)
+    0x05 -> (moved(p, l.next, p.sp - l.main.n), Out(nothing, true, 1, short(l.units, 1)))
+    0x06 | 0x07 -> bulk(p, l, ready, data)
+    _ if is_store(op) or op == 0x24 ->
+      at = place(p, l)
+      crosses = (i32(at.address) & 7) + at.size > 8
+      if not at.on then exit(p, 5, 0)
+      else if not ready then stay(p)
+      else if crosses and p.phase == 0 then stay(State(phase = 1, ..p))
+      else goes(p, l)
+    _ -> exit(p, 2, 0)
+
+store(n, v) = Write(true, n & 1023, v)
+stay(p) = (p, Out(nothing, false, 0, 0))
+exit(p, cause, about) = (State(phase = 0, ..p), Out(nothing, true, cause, about))
+moved(p, pc, sp) = State(pc = pc, sp = sp, phase = 0, ..p)
+goes(p, l) = stay(moved(p, l.next, l.under))
+
+# The step has this result.
+gives(p, l, v) =
+  if l.set then (moved(p, l.next, l.under), Out(store(l.to, v), false, 0, 0))
+  else (moved(p, l.next, l.under + 1), Out(store(l.under, v), false, 0, 0))
+
+# A branch says how far it goes, and the size that the stack has then, or 255 if nothing else has to go.
+jump(p, l) =
+  height = (i32(l.jump) >>> 8) & 255
+  moved(p, l.at + (i32(l.jump) >> 16), if height == 255 then l.under else p.fp + height)
+
+# The long form of a branch keeps some of the values.
+far(p, l) =
+  to = l.at + i32(l.units.a >>> 32)
+  base = p.fp + short(l.units, 1)
+  match l.main.n
+    0 -> stay(moved(p, to, base))
+    1 -> (moved(p, to, base + 1), Out(store(base, l.z), false, 0, 0))
+    n if i32(p.count) == n -> stay(State(count = 0, ..moved(p, to, base + n)))
+    n -> keep(p, n, base)
+
+# Copies one of the `n` last values to where they have to be.
+keep(p, n, base) =
+  i = i32(p.count)
+  (State(count = p.count + 1, phase = 1, ..p), Out(store(base + i, slot(p.sp - n + i)), false, 0, 0))
+
+# A link is where a function was called, and the locals of the caller.
+linked(pc, fp) = zeros(i64(pc)) | (i64(fp) << 32)
+
+enter(p, l, to) =
+  at = link(p, l)
+  (State(fp = l.under - l.main.n, ..moved(p, to, at + 1)), Out(store(at, linked(l.next, p.fp)), false, 0, 0))
+
+# An item of the table has the place of a function, the number of its type, and where its link goes.
+indirect(p, l, ready, data) =
+  kind = i32(p.held >>> 32) & 0xffff
+  if p.phase == 1 then
+    if kind == 0 then exit(p, 7, i32(l.z)) else if kind != short(l.units, 1) then exit(p, 8, 0) else enter(p, l, i32(p.held))
+  else if over(p, l) then exit(p, 6, 0)
+  else stay(if ready then State(held = data, phase = 1, ..p) else p)
+
+# A call in place of the function that is running
+replace(p, l) =
+  n = l.main.n
+  if p.phase == 0 then stay(State(held = slot(p.fp + short(l.units, 1)), phase = 1, ..p))
+  else if i32(p.count) == n then
+    at = link(p, l)
+    (State(count = 0, ..moved(p, i32((l.units.a >>> 48) | (l.units.b << 16)), at + 1)), Out(store(at, p.held), false, 0, 0))
+  else keep(p, n, p.fp)
+
+back(p, l) =
+  n = l.main.n
+  from = if p.phase == 0 then slot(p.fp + short(l.units, 1)) else p.held
+  left = State(fp = i32(from >>> 32), count = 0, ..moved(p, i32(from), p.fp + n))
+  match n
+    0 -> stay(left)
+    1 -> (left, Out(store(p.fp, l.z), false, 0, 0))
+    _ if p.phase == 0 -> stay(State(held = from, phase = 1, ..p))
+    _ if i32(p.count) == n -> stay(left)
+    _ -> keep(p, n, p.fp)
+
+load(p, l, ready, data) =
+  at = place(p, l)
+  by = i64(i32(at.address) & 7) * 8
+  crosses = (i32(at.address) & 7) + at.size > 8
+  if not at.on then exit(p, 5, 0)
+  else if not ready then stay(p)
+  else if crosses and p.phase == 0 then stay(State(held = data >>> by, phase = 1, ..p))
+  else gives(p, l, extended(l.main.op, if p.phase == 1 then p.held | (data << (64 - by)) else data >>> by))
+
+bulk(p, l, ready, data) =
+  copies = l.main.op == 0x06
+  n = piece(p, l)
+  all = zeros(l.z)
+  if p.phase == 0 then
+    if zeros(l.x) + all > p.size or (copies and zeros(l.y) + all > p.size) then exit(p, 5, 0)
+    else if all == 0 then goes(p, l)
+    else stay(State(phase = 1, count = 0, ..p))
+  else if not ready then stay(p)
+  else if copies and p.phase == 1 then stay(State(held = data >>> (n.from & 7) * 8, phase = 2, ..p))
+  else
+    count = p.count + i64(n.size)
+    if count == all then stay(State(count = 0, ..moved(p, l.next, l.under))) else stay(State(phase = 1, count = count, ..p))

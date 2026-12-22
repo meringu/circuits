@@ -85,8 +85,10 @@ name = "circuits"
 version = "1.0.0"
 dependencies = [
  "murulang",
+ "prepare",
  "wasm-encoder 0.264.0",
  "wasmtime",
+ "wast",
 ]
 
 [[package]]
@@ -567,6 +569,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "prepare"
+version = "1.0.0"
+dependencies = [
+ "libm",
+ "wasmparser 0.264.0",
+]
+
+[[package]]
 name = "proc-macro2"
 version = "1.0.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -782,6 +792,12 @@ name = "unicode-ident"
 version = "1.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
+
+[[package]]
+name = "unicode-width"
+version = "0.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ca718471876992059f251e33aafc334346ada08042b7661dd1fe313a9bced557"
 
 [[package]]
 name = "version_check"
@@ -1010,6 +1026,19 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn",
+]
+
+[[package]]
+name = "wast"
+version = "264.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "398d8ec24feb170a7225c6111ed41b3a25ed592c1fdd12671669036570352ef5"
+dependencies = [
+ "bumpalo",
+ "leb128fmt",
+ "memchr",
+ "unicode-width",
+ "wasm-encoder 0.264.0",
 ]
 
 [[package]]

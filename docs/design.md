@@ -36,8 +36,9 @@ of its size is an error.
 - `tests/riscv.rs` runs the official tests in `tests/riscv`: 102 of 105 pass, and the file says why the other three are left out.
 - `hardware/processor.muru` is the processor without the computer. `tests/verilog.rs` compares it with its Verilog on random
   inputs, which are seldom valid programs. No program has been run on the Verilog yet.
-- On an ECP5-85, Yosys and nextpnr need 10,400 lookup tables for it, and estimate 21 MHz. No FPGA has been tried.
-- The simulator does about 28 million ticks in a second (2026-12-22, one core of ub01).
+- Without the WebAssembly mode, Yosys and nextpnr needed 10,400 lookup tables for it on an ECP5-85, and estimated 21 MHz. No
+  FPGA has been tried.
+- The simulator does 15 to 22 million ticks in a second (2026-12-22, one core of ub01, with other work on the machine).
 
 MuruOS starts on it, from `cargo xtask kernel-riscv64` in its repository, with files in memory only. Measured on 2026-12-22,
 when MuruOS interprets its programs: 3 seconds to the prompt, 0.2 for `echo hi`, 1.7 for `ls /bin`, 2.6 for
@@ -46,14 +47,93 @@ when MuruOS interprets its programs: 3 seconds to the prompt, 0.2 for `echo hi`,
 The memory writes 8 bytes at once, after putting the new bytes among the old ones in the same tick. The memory blocks of
 an FPGA can't read and write like that, so the computer needs another memory there.
 
+## WebAssembly as user mode
+
+The kernel is RISC-V, and programs are WebAssembly. The instruction `enter` of the kernel runs steps of a program until the
+program needs the kernel, and then gives the cause. `hardware/riscv/program.muru` does the steps, and shares the memory and
+the part that multiplies and divides with the rest of the processor. The registers of the kernel stay as they are meanwhile.
+
+### Prepared code
+
+The kernel turns each function into units of 16 bits when it is called for the first time. That is `prepare`, a crate
+without `std`, which checks the function with wasmparser. The lower 8 bits of the first unit are the number of the step,
+mostly the one that WebAssembly has for it. The upper 8 bits are its number `n`: a local, a constant, or an offset.
+
+| step | units | what it does |
+|---|---|---|
+| `01` | 3 | the step whose number is `n`, with a number of 32 bits |
+| `02` | 4 | a branch that keeps `n` values: the size of the stack without them, and how far in 32 bits |
+| `04`, `0d`, `0c` | 2 | a branch if the value is 0, if it isn't, or always. `n` is the size of the stack then, or 255 to leave it. The second unit says how far |
+| `05` | 2 | calls the kernel with `n` values: the number of the function |
+| `06`, `07` | 1 | copies or fills memory |
+| `0e` | 3 | takes one of the branches (`02` or `0f`) that follow. The other units are their number, without the last |
+| `0f` | 2 | returns `n` values: where the link is |
+| `10` | 4 | calls a function with `n` parameters: where the link goes, and the place of the function in 32 bits |
+| `11` | 2 | calls a function of the table: the number of its type |
+| `12` | 5 | a call in place of the function that is running: where the link is, where the new one goes, and the place |
+| `41`, `42` | 1 | a constant from -128 to 127 |
+| `43`, `44` | 3, 5 | a constant of 32 or 64 bits |
+
+`block`, `loop`, `end` and the conversions that keep the bits are no steps. Places in the code are counted in units from its
+start, so the code can be anywhere. It starts with four units for each function, which call the kernel until the function is
+prepared, and are a branch to it afterwards. A local that is read before it certainly has a value is set to 0 by ordinary
+steps at the start of the function.
+
+### The stack
+
+Parameters, other locals, a link and values are items of 8 bytes in one stack. The link is the place to return to and the
+caller's first local. The processor holds the last 1024 items, and moves others to memory and back, one at a time, when it
+needs room or they are needed. A function can use up to 900.
+
+### Several steps in one tick
+
+The processor sees 5 to 8 units at once. Up to two `local.get` or constants, a step that uses them, and a `local.set` or a
+branch after it take one tick together. A load takes one more. A cache holds 16 KB of prepared code.
+
+### Memory
+
+Every load and store adds the start of the program's memory to its address and compares it with the size. That keeps programs
+apart without page tables. An address doesn't have to be a multiple of anything.
+
+### What the kernel sees
+
+`enter rd` is `0000000 00000 00000 000 rd 0001011`. The lower 8 bits of `rd` are the cause: 0 an interrupt, 1 a call of the
+kernel, with the number of the function above, and from 2 on errors, for which `prepare::steps::cause` has the names. `flush`,
+the same with 001 instead of 000, puts all of the stack into memory. The kernel does that before another program has its turn.
+
+| register | |
+|---|---|
+| `7c0` | the start of the code. Writing it empties the cache, and so does `fence.i` |
+| `7c1`, `7c2` | the start of the memory, and its size in bytes |
+| `7c3`, `7c4` | the start of the stack, and how many items it can have, with room for 1024 more |
+| `7c5` | the start of the globals, with 8 bytes for each |
+| `7c6`, `7c7` | the start of the table, and its size. Each item has the place of the function, its type from bit 32, and where its link goes from bit 48 |
+| `7c8`, `7c9`, `7ca` | the place in the code, the first local, and the size of the stack |
+| `7cb` | writing it puts a value on the stack, such as the result of a call |
+| `7d0` to `7df` | the values of a call of the kernel |
+
+An interrupt that is enabled in `mie` ends `enter`, or is an ordinary trap if `mstatus` allows those. It waits for the end of
+a step, which for a large copy can be long.
+
+The kernel does the steps with floating-point numbers, `memory.grow`, `memory.init` and `data.drop`. `prepare` has the
+arithmetic for it. A module can have one table and one memory, and can only import functions. Steps that change the table
+aren't supported. `return_call_indirect` is a call and a return, so it uses the stack.
+
+### Tests and measurements
+
+- `tests/program.rs` runs 57 files of the official tests of WebAssembly: 19,968 checks pass. It prints what it leaves out, and
+  runs some of them again with an interrupt every 60 ticks.
+- `circuits start` runs a program without an operating system. The `sort` of MuruOS needs 86 million ticks for 20,000 lines,
+  and `wc` 3.6 million.
+- In `sort`, a step takes 1.2 ticks, counting steps that are done together as one. Half of the ticks go to groups that start
+  with `local.get`, and most of those only copy a local for a call.
+- The simulator does about 8 million ticks in a second in this mode, and 20 million in the kernel (2026-12-22, with other work
+  on the machine).
+
 ## Next
 
 1. **A disk and a network card**, each a module on the bus.
-2. **WebAssembly as user mode.** The processor has a second decoder. An instruction of the kernel starts or continues a
-   program. A call of an imported function, an error such as a division by zero, and the clock's interrupt go back to the
-   kernel. Each load and store adds the start of the program's memory and compares with its end, so programs are kept
-   apart without page tables. When the kernel loads a program, it writes the numbers in the code with a fixed length and
-   puts the target into each branch. The steps `local.get`, `local.get`, `i32.add`, `local.set` are done as one.
+2. **MuruOS on the WebAssembly mode.** Its kernel still interprets programs.
 3. **A graphics processor** that runs one list of operations for many pixels at the same time, and a screen.
 
 Simulating each wire is slow. So each module can have a second version that is only fast: the processor turned into

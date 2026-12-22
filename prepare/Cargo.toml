@@ -1,0 +1,10 @@
+[package]
+name = "prepare"
+version = "1.0.0"
+edition = "2024"
+license = "MIT"
+description = "Prepares WebAssembly modules for the processor of Circuits"
+
+[dependencies]
+libm = "0.2"
+wasmparser = { version = "0.264", default-features = false, features = ["features", "validate"] }

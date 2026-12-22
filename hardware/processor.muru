@@ -1,8 +1,9 @@
 # The processor alone, with its bus on the outside.
 
 import "riscv/core.muru"
+import "riscv/program.muru"
 
-type Out = Out(regs : core.Write, bus : core.Request, asleep : bool)
+type Out = Out(regs : program.Write, stack : program.Write, cache : program.Write, tags : program.Write, bus : program.Ask, asleep : bool)
 
 export start : core.State
 start = core.begin(0x80000000)
@@ -10,4 +11,4 @@ start = core.begin(0x80000000)
 export step : (core.State, core.In) -> (core.State, Out)
 step(s, in) =
   (next, out) = core.step(s, in)
-  (next, Out(out.regs, core.ask(s), out.asleep))
+  (next, Out(out.regs, out.stack, out.cache, out.tags, core.ask(s), out.asleep))

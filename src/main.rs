@@ -9,6 +9,8 @@ const HELP: &str = "circuits: hardware written in Murulang
   circuits speed FILE.muru [TICKS] how many ticks it does in a second, with all inputs 0
   circuits boot FILE.muru PROGRAM [TICKS]  start a RISC-V program (ELF) on a computer, with the terminal as its serial port;
                                    ctrl-] ends it
+  circuits start FILE.muru PROGRAM [ARGUMENTS]  run a WebAssembly program on a computer without an operating system. It can
+                                   read its input and write, but has no files
   circuits size FILE.muru          how many operations, wires and bits of state it has";
 
 fn main() {
@@ -57,6 +59,12 @@ fn work(args: &[String]) -> Result<(), String> {
             }
             result?;
             std::process::exit(machine.off.unwrap_or(0) as i32);
+        }
+        "start" => {
+            let program = args.get(2).ok_or(HELP)?;
+            let wasm = std::fs::read(program).map_err(|e| format!("{program}: {e}"))?;
+            let status = circuits::wasi::start(Machine::new(&net)?, wasm, &args[2..])?;
+            std::process::exit(status);
         }
         "size" => {
             let w = widths(&net);

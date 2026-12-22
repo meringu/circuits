@@ -2,11 +2,12 @@
 # A request for any other address goes out as `bus`, and `pause` is 1 until `device` answers it.
 
 import "riscv/core.muru"
+import "riscv/program.muru"
 
 type State = State(core : core.State, ready : bool, from : i64, data : i64, time : i64, alarm : i64, software : bool)
 type In = In(device : core.Answer, external : bool)
 type Write = Write(on : bool, to : i32, value : i64)
-type Out = Out(regs : core.Write, ram : Write, bus : core.Request, pause : bool, asleep : bool)
+type Out = Out(regs : program.Write, stack : program.Write, cache : program.Write, tags : program.Write, ram : Write, bus : program.Ask, pause : bool, asleep : bool)
 
 host ram : i32 -> i64 from "memory"
 
@@ -41,7 +42,7 @@ step(s, in) =
     alarm = if changed and at == 0x4000 then merge(s.alarm, r.data, r.mask) else s.alarm,
     software = if changed and at == 0 and r.mask & 1 != 0 then r.data & 1 != 0 else s.software)
   stores = Write(r.on and memory and r.write, place, merge(now, r.data, r.mask))
-  (next, Out(out.regs, stores, core.Request(on = outside, ..r), outside and not in.device.ready, out.asleep))
+  (next, Out(out.regs, out.stack, out.cache, out.tags, stores, program.Ask(on = outside, ..r), outside and not in.device.ready, out.asleep))
 
 core_below(a, b) = (a ^ (1 << 63)) < (b ^ (1 << 63))
 
