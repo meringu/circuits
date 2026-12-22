@@ -16,7 +16,7 @@ const NAMES: &[&str] = &[
     "proc_exit",
 ];
 /// All others say that they aren't there.
-const OTHERS: u16 = NAMES.len() as u16;
+const OTHERS: usize = NAMES.len();
 const NOSYS: u64 = 52;
 const FAULT: u64 = 21;
 const IO: u64 = 29;
@@ -33,17 +33,17 @@ fn word(memory: &[u8], at: u64) -> Option<u64> {
 
 /// Runs `_start`, and gives the status of the program.
 pub fn start(machine: Machine, wasm: Vec<u8>, args: &[String]) -> Result<i32, String> {
-    let find = |_: &str, name: &str| Some(NAMES.iter().position(|n| *n == name).map_or(OTHERS, |i| i as u16));
-    let module = Module::new(wasm, &mut { find })?;
+    let find = |_: &str, name: &str| Some(NAMES.iter().position(|n| *n == name).unwrap_or(OTHERS));
+    let module = Module::new(wasm, &find)?;
     let start = module.export("_start").ok_or("the program has no `_start`")?;
     let mut program = Program::new(machine, module)?;
     let mut status = None;
-    let mut host = |n: u16, a: &[u64], memory: &mut [u8]| -> Answer {
-        if NAMES.get(n as usize) == Some(&"proc_exit") {
+    let mut host = |n: usize, a: &[u64], memory: &mut [u8]| -> Answer {
+        if NAMES.get(n) == Some(&"proc_exit") {
             status = Some(a[0] as i32);
             return Err("the program ended".into());
         }
-        Ok(Some(call(n, a, memory, args).unwrap_or(FAULT)))
+        Ok(call(n, a, memory, args).unwrap_or(FAULT))
     };
     let begun = std::time::Instant::now();
     let result = program.call(start, &[], &mut host);
@@ -56,8 +56,8 @@ pub fn start(machine: Machine, wasm: Vec<u8>, args: &[String]) -> Result<i32, St
 }
 
 /// The number of an error, or 0. Nothing if an address is wrong.
-fn call(n: u16, a: &[u64], memory: &mut [u8], args: &[String]) -> Option<u64> {
-    match NAMES.get(n as usize).copied().unwrap_or("") {
+fn call(n: usize, a: &[u64], memory: &mut [u8], args: &[String]) -> Option<u64> {
+    match NAMES.get(n).copied().unwrap_or("") {
         "args_sizes_get" => {
             put(memory, a[0], &(args.len() as u32).to_le_bytes())?;
             let size: usize = args.iter().map(|a| a.len() + 1).sum();

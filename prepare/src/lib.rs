@@ -40,14 +40,34 @@ struct Type {
     number: u16,
 }
 
+/// A function that the program imports
+#[derive(Clone, Copy)]
+pub struct Import {
+    /// Which function of the kernel it is
+    pub number: usize,
+    pub params: usize,
+    /// How many bits its result has: 0, 32 or 64
+    result: u32,
+}
+
+impl Import {
+    /// What to put on the stack for a result
+    pub fn result(&self, value: u64) -> Option<u64> {
+        match self.result {
+            0 => None,
+            32 => Some(value as u32 as u64),
+            _ => Some(value),
+        }
+    }
+}
+
 struct Function {
     kind: usize,
     /// Its place in the module. An import has none.
     body: Range<usize>,
     /// Where the prepared code is
     at: Option<u32>,
-    /// Which function of the kernel an import is
-    import: u16,
+    import: Option<Import>,
     /// How many locals it has, with its parameters: that is where the link goes.
     locals: usize,
 }
@@ -95,8 +115,8 @@ pub fn features() -> WasmFeatures {
 }
 
 impl Module {
-    /// `import` gives the number of a function of the kernel, below 0x4000, from the names of a module and a function.
-    pub fn new(wasm: Vec<u8>, import: &mut dyn FnMut(&str, &str) -> Option<u16>) -> Result<Module, String> {
+    /// `number` gives the number of a function of the kernel from the names of a module and the function.
+    pub fn new(wasm: Vec<u8>, number: &dyn Fn(&str, &str) -> Option<usize>) -> Result<Module, String> {
         let mut m = Module {
             wasm: Vec::new(),
             resources: None,
@@ -119,7 +139,7 @@ impl Module {
             let payload = payload.map_err(text)?;
             if let ValidPayload::Func(f, body) = validator.payload(&payload).map_err(text)? {
                 m.resources.get_or_insert(f.resources);
-                next = next.max(m.functions.iter().take_while(|f| f.import != steps::NO_IMPORT).count());
+                next = next.max(m.functions.iter().take_while(|f| f.import.is_some()).count());
                 m.define(next, &body)?;
                 next += 1;
                 continue;
@@ -145,18 +165,29 @@ impl Module {
                             return Err(format!("it imports `{}`, which isn't a function", i.name));
                         };
                         let (kind, missing) = (kind as usize, || format!("there is no `{}` in `{}`", i.name, i.module));
-                        let import = import(i.module, i.name).ok_or_else(missing)?;
-                        let locals = m.types[kind].params as usize;
-                        if locals > ARGUMENTS {
-                            return Err(format!("`{}` has more than {ARGUMENTS} parameters", i.name));
+                        let number = number(i.module, i.name).ok_or_else(missing)?;
+                        let (params, results) = &known[m.types[kind].number as usize - 1];
+                        let result = match results[..] {
+                            [] => 0,
+                            [ValType::I64 | ValType::F64] => 64,
+                            [_] => 32,
+                            _ => return Err(format!("`{}` has more than one result", i.name)),
+                        };
+                        let params = params.len();
+                        if params > ARGUMENTS || m.functions.len() >= steps::help::FLOAT as usize {
+                            return Err(format!(
+                                "`{}` has more than {ARGUMENTS} parameters, or is one too many",
+                                i.name
+                            ));
                         }
+                        let (import, locals) = (Some(Import { number, params, result }), params);
                         m.functions.push(Function { kind, body: 0..0, at: None, import, locals });
                     }
                 }
                 Payload::FunctionSection(all) => {
                     for kind in all {
                         let kind = kind.map_err(text)? as usize;
-                        m.functions.push(Function { kind, body: 0..0, at: None, import: steps::NO_IMPORT, locals: 0 });
+                        m.functions.push(Function { kind, body: 0..0, at: None, import: None, locals: 0 });
                     }
                 }
                 Payload::TableSection(all) => {
@@ -309,6 +340,11 @@ impl Module {
         (pc - 2) / 4
     }
 
+    /// The import that a call of the kernel is about, by the number in the cause
+    pub fn import(&self, number: u16) -> Option<Import> {
+        self.functions.get(number as usize)?.import
+    }
+
     pub fn export(&self, name: &str) -> Option<u32> {
         self.exports.get(name).copied()
     }
@@ -334,12 +370,12 @@ impl Module {
         if f.at.is_some() {
             return Ok(());
         }
-        let units = if f.import == steps::NO_IMPORT {
+        let units = if f.import.is_none() {
             function::prepare(self, function)?
         } else {
             let t = &self.types[f.kind];
             let mut units: Vec<u16> = (0..t.params).map(|i| step::GET | i << 8).collect();
-            units.extend([step::HOST | t.params << 8, f.import, step::RETURN | t.results << 8, t.params]);
+            units.extend([step::HOST | t.params << 8, function as u16, step::RETURN | t.results << 8, t.params]);
             units
         };
         let place = self.functions[function as usize].locals as u16 + 1;

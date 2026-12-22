@@ -67,7 +67,7 @@ impl Tests {
                 // Only the last module is there.
                 let args: Vec<u64> = call.args.iter().map(arg).collect::<Option<_>>()?;
                 let function = program.module.export(call.name).filter(|_| call.module.is_none())?;
-                Some(program.call(function, &args, &mut |_, _, _| Ok(None)))
+                Some(program.call(function, &args, &mut |_, _, _| Ok(0)))
             }
             _ => None,
         }
@@ -100,12 +100,12 @@ impl Tests {
     fn module(&mut self, name: &str, bytes: Vec<u8>, net: &Net, share: u64) {
         let machine = self.program.take().map_or_else(|| Machine::new(net).unwrap(), |p| p.machine);
         let print = |module: &str, name: &str| (module == "spectest" && name.starts_with("print")).then_some(0);
-        let program = Module::new(bytes, &mut { print }).and_then(|m| Program::new(machine, m));
+        let program = Module::new(bytes, &print).and_then(|m| Program::new(machine, m));
         match program {
             Ok(mut p) => {
                 p.share = share;
                 if let Some(start) = p.module.start
-                    && let Err(e) = p.call(start, &[], &mut |_, _, _| Ok(None))
+                    && let Err(e) = p.call(start, &[], &mut |_, _, _| Ok(0))
                 {
                     self.failed.push(format!("{name}: start: {e}"));
                 }

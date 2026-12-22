@@ -97,6 +97,8 @@ apart without page tables. An address doesn't have to be a multiple of anything.
 
 ### What the kernel sees
 
+Bit 23 of `misa` says that the processor has this mode.
+
 `enter rd` is `0000000 00000 00000 000 rd 0001011`. The lower 8 bits of `rd` are the cause: 0 an interrupt, 1 a call of the
 kernel, with the number of the function above, and from 2 on errors, for which `prepare::steps::cause` has the names. `flush`,
 the same with 001 instead of 000, puts all of the stack into memory. The kernel does that before another program has its turn.

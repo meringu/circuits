@@ -94,10 +94,10 @@ fn driver() -> Vec<u32> {
     p
 }
 
-/// What an imported function gives: its result if it has one, or why the program has to stop.
-pub type Answer = Result<Option<u64>, String>;
+/// What an imported function gives: its result, which one without a result can leave at 0, or why the program has to stop.
+pub type Answer = Result<u64, String>;
 /// The imported functions, with their number, their arguments and the memory of the program
-pub type Host<'a> = dyn FnMut(u16, &[u64], &mut [u8]) -> Answer + 'a;
+pub type Host<'a> = dyn FnMut(usize, &[u64], &mut [u8]) -> Answer + 'a;
 
 pub struct Program {
     /// Another program can have it afterwards.
@@ -187,7 +187,11 @@ impl Program {
                 (cause::HOST, n) if n >= help::FLOAT => {
                     value = Some(float::work(n - help::FLOAT, &args).map_err(message)?);
                 }
-                (cause::HOST, n) => value = host(n, &args, &mut ram[MEMORY..MEMORY + self.pages * PAGE])?,
+                (cause::HOST, n) => {
+                    let import = self.module.import(n).ok_or("a call of nothing")?;
+                    let memory = &mut ram[MEMORY..MEMORY + self.pages * PAGE];
+                    value = import.result(host(import.number, &args[..import.params], memory)?);
+                }
                 _ => return Err(message(why).into()),
             }
         }

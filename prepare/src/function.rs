@@ -1,6 +1,5 @@
 //! One function
 
-use crate::steps::NO_IMPORT;
 use crate::steps::{help, step};
 use crate::{MOST, Module, features, stub, text};
 use alloc::format;
@@ -321,7 +320,7 @@ impl Writer<'_> {
             Operator::Call { function_index: f } => self.call(f)?,
             Operator::ReturnCall { function_index: f } => {
                 let function = &self.module.functions[f as usize];
-                if function.import != NO_IMPORT {
+                if function.import.is_some() {
                     self.call(f)?;
                     return self.back();
                 }
@@ -445,8 +444,8 @@ impl Writer<'_> {
         if params > 255 {
             return Err("a function has too many parameters".into());
         }
-        if f.import != NO_IMPORT {
-            self.host(params as usize, f.import);
+        if f.import.is_some() {
+            self.host(params as usize, index as u16);
         } else {
             self.units.extend([step::CALL | params << 8, f.locals as u16]);
             self.units.extend(halves(f.at.unwrap_or(stub(index))));

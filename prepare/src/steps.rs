@@ -31,7 +31,7 @@ pub mod step {
     pub const CONST_64: u16 = 0x44;
 }
 
-/// What a program calls the kernel for besides its imports. Steps with floating-point numbers are `FLOAT` and their
+/// What a program calls the kernel for besides its imports, which have the lower numbers. Steps with floating-point numbers are `FLOAT` and their
 /// number in WebAssembly, and those that start with 0xfc are `FLOAT` and 0x100 and their second number.
 pub mod help {
     pub const FLOAT: u16 = 0x4000;
@@ -43,8 +43,6 @@ pub mod help {
     /// The function that the kernel called has returned.
     pub const END: u16 = 0xfffe;
 }
-
-pub(crate) const NO_IMPORT: u16 = 0xffff;
 
 /// Why a program stopped: the lower 8 bits of what `enter` gives. The rest is the number of the function for `HOST`, and
 /// the place in the table for `EMPTY`.

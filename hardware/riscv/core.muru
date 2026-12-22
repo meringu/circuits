@@ -249,7 +249,7 @@ read_control(s, in, n) =
   c = s.control
   match n
     0x300 -> 0x1800 | (if c.on then 8 else 0) | (if c.before then 0x80 else 0)
-    0x301 -> 0x8000000000001105
+    0x301 -> 0x8000000000801105
     0x304 -> i64(c.enabled)
     0x305 -> c.vector
     0x340 -> c.scratch
