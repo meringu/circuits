@@ -1,5 +1,5 @@
 use circuits::{fast::Fast, machine::Machine, open, run::Run, verilog::verilog, widths::widths};
-use std::io::Write;
+use std::io::{IsTerminal, Read, Write};
 use std::path::Path;
 
 const HELP: &str = "circuits: hardware written in Murulang
@@ -7,7 +7,8 @@ const HELP: &str = "circuits: hardware written in Murulang
   circuits verilog FILE.muru       write it as Verilog
   circuits run FILE.muru [TICKS]   simulate it with all inputs 0, and show the state after each tick
   circuits speed FILE.muru [TICKS] how many ticks it does in a second, with all inputs 0
-  circuits boot FILE.muru PROGRAM  start a RISC-V program (ELF) on a computer, with the terminal as its serial port
+  circuits boot FILE.muru PROGRAM [TICKS]  start a RISC-V program (ELF) on a computer, with the terminal as its serial port;
+                                   ctrl-] ends it
   circuits size FILE.muru          how many operations, wires and bits of state it has";
 
 fn main() {
@@ -46,21 +47,15 @@ fn work(args: &[String]) -> Result<(), String> {
         }
         "boot" => {
             let program = args.get(2).ok_or(HELP)?;
+            let most = args.get(3).map_or(Ok(u64::MAX), |n| n.parse()).map_err(|_| "TICKS has to be a number")?;
             let mut machine = Machine::new(&net)?;
             machine.load(&std::fs::read(program).map_err(|e| format!("{program}: {e}"))?)?;
-            let start = std::time::Instant::now();
-            while machine.off.is_none() {
-                machine.run(1_000_000);
-                let mut out = std::io::stdout();
-                out.write_all(&machine.sent).and_then(|()| out.flush()).map_err(|e| e.to_string())?;
-                machine.sent.clear();
+            let raw = stty(&["-icanon", "-echo", "-isig", "-icrnl"]);
+            let result = boot(&mut machine, most);
+            if raw {
+                stty(&["icanon", "echo", "isig", "icrnl"]);
             }
-            let (time, done) = (start.elapsed().as_secs_f64(), machine.register("core.done").unwrap_or(0));
-            eprintln!(
-                "{} ticks and {done} instructions in {time:.2} s: {:.1} million ticks in a second",
-                machine.ticks,
-                machine.ticks as f64 / time / 1e6
-            );
+            result?;
             std::process::exit(machine.off.unwrap_or(0) as i32);
         }
         "size" => {
@@ -69,6 +64,55 @@ fn work(args: &[String]) -> Result<(), String> {
             println!("{} bits of state", w.state.iter().sum::<u32>());
         }
         _ => return Err(HELP.into()),
+    }
+    Ok(())
+}
+
+/// Changes the terminal, if there is one, and says whether it did.
+fn stty(settings: &[&str]) -> bool {
+    let command = std::process::Command::new("stty").args(settings).stderr(std::process::Stdio::null()).status();
+    std::io::stdin().is_terminal() && command.is_ok_and(|s| s.success())
+}
+
+fn boot(machine: &mut Machine, most: u64) -> Result<(), String> {
+    // Leaves the simulator, as ctrl-C is for the program.
+    const LEAVE: u8 = 0x1d;
+    let (send, keys) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for byte in std::io::stdin().lock().bytes().map_while(Result::ok) {
+            if send.send(byte).is_err() {
+                return;
+            }
+        }
+    });
+    let start = std::time::Instant::now();
+    let mut out = std::io::stdout();
+    'on: while machine.off.is_none() && machine.ticks < most {
+        machine.run(100_000);
+        out.write_all(&machine.sent).and_then(|()| out.flush()).map_err(|e| e.to_string())?;
+        machine.sent.clear();
+        for key in keys.try_iter() {
+            if key == LEAVE {
+                break 'on;
+            }
+            machine.keys.push_back(key);
+        }
+        // A tick is 100 ns for the program. While it waits, its clock doesn't run ahead of the real one.
+        let clock = std::time::Duration::from_nanos(machine.ticks * 100);
+        if machine.asleep() {
+            std::thread::sleep(clock.saturating_sub(start.elapsed()));
+        }
+    }
+    let (time, done) = (start.elapsed().as_secs_f64(), machine.register("core.done").unwrap_or(0));
+    eprintln!(
+        "\n{} ticks and {done} instructions in {time:.2} s: {:.1} million ticks in a second",
+        machine.ticks,
+        machine.ticks as f64 / time / 1e6
+    );
+    if machine.off.is_none() {
+        for name in ["pc", "control.back", "control.cause", "control.value"] {
+            eprintln!("{name}: {:#x}", machine.register(&format!("core.{name}")).unwrap_or(0));
+        }
     }
     Ok(())
 }

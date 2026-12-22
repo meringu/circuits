@@ -25,6 +25,7 @@ pub struct Machine {
     ready: usize,
     answer: usize,
     pause: usize,
+    asleep: usize,
     bus: [usize; 4],
     pub ticks: u64,
     /// What the serial port has sent
@@ -50,6 +51,7 @@ impl Machine {
             ready: input("device.ready")?,
             answer: input("device.data")?,
             pause: output("pause")?,
+            asleep: output("asleep")?,
             bus: [output("bus.write")?, output("bus.address")?, output("bus.data")?, output("bus.mask")?],
             ticks: 0,
             sent: vec![],
@@ -61,6 +63,11 @@ impl Machine {
     pub fn ram(&mut self) -> &mut [u8] {
         let from = self.ram;
         &mut self.fast.bytes()[from..from + RAM_SIZE as usize]
+    }
+
+    /// Whether the processor waited for an interrupt in the last tick
+    pub fn asleep(&mut self) -> bool {
+        self.fast.output(self.asleep) & 1 != 0
     }
 
     /// What a register of the circuit holds, by its name.
@@ -122,6 +129,11 @@ impl Machine {
     fn device(&mut self, r: Request) -> u64 {
         match r.address & !7 {
             0x1000_0000 => self.serial(r),
+            // The date: nanoseconds since 1970, in two halves
+            0x10_1000 if !r.write => {
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+                now.map_or(0, |t| t.as_nanos() as u64)
+            }
             0x10_0000 if r.write => {
                 match r.data as u32 & 0xffff {
                     0x5555 => self.off = Some(0),

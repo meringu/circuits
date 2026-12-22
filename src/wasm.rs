@@ -5,6 +5,7 @@
 use crate::net::{Id, Net, Op, uses};
 use crate::widths::widths;
 use murulang::wasm::ValTy;
+use std::collections::HashMap;
 use wasm_encoder::{
     BlockType, CodeSection, ExportKind, ExportSection, Function, FunctionSection, Instruction as I, MemArg,
     MemArgTarget, MemorySection, MemoryType, Module, TypeSection, ValType,
@@ -40,47 +41,108 @@ struct Scope {
     ops: Vec<Id>,
 }
 
+/// Choices with the same condition, which become one `if`
+struct Group {
+    test: Id,
+    members: Vec<Id>,
+    yes: usize,
+    no: usize,
+}
+
 /// The place where each operation is done: the innermost part of the code that has all its uses.
 struct Plan {
     scopes: Vec<Scope>,
-    /// The two sides of each `Choose`
-    sides: Vec<Option<(usize, usize)>>,
+    home: Vec<Option<usize>>,
+    groups: Vec<Group>,
+    /// The group of each `Choose`
+    group: Vec<Option<usize>>,
+}
+
+impl Plan {
+    fn common(&self, mut a: usize, mut b: usize) -> usize {
+        while a != b {
+            if self.scopes[a].depth >= self.scopes[b].depth {
+                a = self.scopes[a].parent
+            } else {
+                b = self.scopes[b].parent
+            }
+        }
+        a
+    }
+
+    fn used(&mut self, id: Id, at: usize) {
+        self.home[id as usize] = Some(self.home[id as usize].map_or(at, |h| self.common(h, at)));
+    }
+
+    /// Whether working out `from` needs one of `to`, if each group so far is worked out in one go.
+    fn needs(&self, net: &Net, from: &[Id], to: &[Id]) -> bool {
+        let mut target = vec![false; net.ops.len()];
+        to.iter().for_each(|id| target[*id as usize] = true);
+        let mut seen = vec![false; net.ops.len()];
+        let mut groups = vec![false; self.groups.len()];
+        let mut todo: Vec<Id> = from.to_vec();
+        // The start doesn't count, but what it needs does.
+        while let Some(id) = todo.pop() {
+            for u in uses(net.ops[id as usize]) {
+                if std::mem::replace(&mut seen[u as usize], true) {
+                    continue;
+                }
+                todo.push(u);
+                if target[u as usize] {
+                    return true;
+                }
+                let Some(g) = self.group[u as usize] else { continue };
+                if !std::mem::replace(&mut groups[g], true) {
+                    if self.groups[g].members.iter().any(|m| target[*m as usize]) {
+                        return true;
+                    }
+                    todo.extend(&self.groups[g].members);
+                }
+            }
+        }
+        false
+    }
 }
 
 fn plan(net: &Net) -> Plan {
-    let mut scopes = vec![Scope { parent: 0, depth: 0, ops: vec![] }];
-    let mut home: Vec<Option<usize>> = vec![None; net.ops.len()];
-    let mut sides = vec![None; net.ops.len()];
-    let common = |scopes: &[Scope], mut a: usize, mut b: usize| {
-        while a != b {
-            if scopes[a].depth >= scopes[b].depth { a = scopes[a].parent } else { b = scopes[b].parent }
-        }
-        a
+    let mut p = Plan {
+        scopes: vec![Scope { parent: 0, depth: 0, ops: vec![] }],
+        home: vec![None; net.ops.len()],
+        groups: vec![],
+        group: vec![None; net.ops.len()],
     };
-    let used = |scopes: &[Scope], home: &mut Vec<Option<usize>>, id: Id, at: usize| {
-        let h = &mut home[id as usize];
-        *h = Some(h.map_or(at, |h| common(scopes, h, at)));
-    };
-    net.ends().into_iter().for_each(|id| used(&scopes, &mut home, id, 0));
+    let mut open: HashMap<(usize, Id), Vec<usize>> = HashMap::new();
+    net.ends().into_iter().for_each(|id| p.used(id, 0));
     // Backwards, so that all uses of an operation are placed before it.
-    for id in (0..net.ops.len()).rev() {
-        let Some(at) = home[id] else { continue };
-        scopes[at].ops.push(id as Id);
-        if let Op::Choose(c, a, b) = net.ops[id] {
-            used(&scopes, &mut home, c, at);
-            let depth = scopes[at].depth + 1;
-            let new = scopes.len();
-            for (side, value) in [a, b].into_iter().enumerate() {
-                scopes.push(Scope { parent: at, depth, ops: vec![] });
-                used(&scopes, &mut home, value, new + side);
-            }
-            sides[id] = Some((new, new + 1));
-        } else {
-            uses(net.ops[id]).for_each(|u| used(&scopes, &mut home, u, at));
-        }
+    for id in (0..net.ops.len() as Id).rev() {
+        let Some(at) = p.home[id as usize] else { continue };
+        p.scopes[at].ops.push(id);
+        let Op::Choose(test, a, b) = net.ops[id as usize] else {
+            uses(net.ops[id as usize]).for_each(|u| p.used(u, at));
+            continue;
+        };
+        p.used(test, at);
+        let same = open.entry((at, test)).or_default();
+        let fits = |g: &&usize| {
+            let members = &p.groups[**g].members;
+            !p.needs(net, members, &[id]) && !p.needs(net, &[id], members)
+        };
+        let g = same.iter().find(fits).copied().unwrap_or_else(|| {
+            let depth = p.scopes[at].depth + 1;
+            let yes = p.scopes.len();
+            p.scopes.extend([0, 1].map(|_| Scope { parent: at, depth, ops: vec![] }));
+            p.groups.push(Group { test, members: vec![], yes, no: yes + 1 });
+            same.push(p.groups.len() - 1);
+            p.groups.len() - 1
+        });
+        p.groups[g].members.push(id);
+        p.group[id as usize] = Some(g);
+        let (yes, no) = (p.groups[g].yes, p.groups[g].no);
+        p.used(a, yes);
+        p.used(b, no);
     }
-    scopes.iter_mut().for_each(|s| s.ops.reverse());
-    Plan { scopes, sides }
+    p.scopes.iter_mut().for_each(|s| s.ops.reverse());
+    p
 }
 
 fn val(ty: ValTy) -> ValType {
@@ -93,6 +155,7 @@ struct Writer<'a> {
     places: &'a Places,
     /// The local of each operation; constants have none.
     locals: Vec<u32>,
+    done: Vec<bool>,
     code: Function,
 }
 
@@ -134,50 +197,108 @@ impl Writer<'_> {
         self.code.instruction(&I::I32Shl);
     }
 
+    /// Whether an operation needs code: constants are written where they are used, and the rest is in locals already.
+    fn has_code(&self, id: Id) -> bool {
+        !matches!(self.net.ops[id as usize], Op::Const(_) | Op::Input(_) | Op::State(_))
+    }
+
     fn scope(&mut self, at: usize) {
-        for id in std::mem::take(&mut self.plan.scopes[at].ops) {
-            let ty = self.net.types[id as usize];
-            match self.net.ops[id as usize] {
-                // Registers and inputs are in their locals already.
-                Op::Const(_) | Op::Input(_) | Op::State(_) => continue,
-                Op::Read(m, a) => {
-                    self.get(a);
-                    self.address(self.net.types[a as usize]);
-                    self.load(ty, self.places.memories[m as usize].0);
-                }
-                Op::One(code, a) => {
-                    self.get(a);
-                    self.code.raw([code as u8]);
-                }
-                Op::Two(code, a, b) => {
-                    self.get(a);
-                    self.get(b);
-                    self.code.raw([code as u8]);
-                }
-                Op::Choose(c, a, b) => {
-                    let (x, y) = self.plan.sides[id as usize].unwrap();
-                    let empty = |w: &Self, s: usize| {
-                        w.plan.scopes[s].ops.iter().all(|o| uses(w.net.ops[*o as usize]).next().is_none())
-                    };
-                    if empty(self, x) && empty(self, y) {
-                        self.get(a);
-                        self.get(b);
-                        self.get(c);
-                        self.code.instruction(&I::Select);
-                    } else {
-                        self.get(c);
-                        self.code.instruction(&I::If(BlockType::Result(val(ty))));
-                        self.scope(x);
-                        self.get(a);
-                        self.code.instruction(&I::Else);
-                        self.scope(y);
-                        self.get(b);
-                        self.code.instruction(&I::End);
-                    }
-                }
-            }
-            self.code.instruction(&I::LocalSet(self.locals[id as usize]));
+        for id in self.plan.scopes[at].ops.clone() {
+            self.op(id, at);
         }
+    }
+
+    /// First does what an operation needs from the same scope.
+    fn before(&mut self, id: Id, at: usize) {
+        if self.plan.home[id as usize] == Some(at) {
+            self.op(id, at);
+        }
+    }
+
+    /// The same for all that a scope inside `at` needs
+    fn before_scope(&mut self, inner: usize, at: usize) {
+        for id in self.plan.scopes[inner].ops.clone() {
+            uses(self.net.ops[id as usize]).for_each(|u| self.before(u, at));
+            // Once for each group, not for each of its members
+            if let Some(g) = self.plan.group[id as usize].filter(|g| self.plan.groups[*g].members[0] == id) {
+                let (yes, no) = (self.plan.groups[g].yes, self.plan.groups[g].no);
+                self.before_scope(yes, at);
+                self.before_scope(no, at);
+            }
+        }
+    }
+
+    fn op(&mut self, id: Id, at: usize) {
+        if !self.has_code(id) || std::mem::replace(&mut self.done[id as usize], true) {
+            return;
+        }
+        let ty = self.net.types[id as usize];
+        match self.net.ops[id as usize] {
+            Op::Const(_) | Op::Input(_) | Op::State(_) => {}
+            Op::Read(m, a) => {
+                self.before(a, at);
+                self.get(a);
+                self.address(self.net.types[a as usize]);
+                self.load(ty, self.places.memories[m as usize].0);
+            }
+            Op::One(code, a) => {
+                self.before(a, at);
+                self.get(a);
+                self.code.raw([code as u8]);
+            }
+            Op::Two(code, a, b) => {
+                self.before(a, at);
+                self.before(b, at);
+                self.get(a);
+                self.get(b);
+                self.code.raw([code as u8]);
+            }
+            Op::Choose(..) => return self.choices(self.plan.group[id as usize].unwrap(), at),
+        }
+        self.code.instruction(&I::LocalSet(self.locals[id as usize]));
+    }
+
+    fn choices(&mut self, g: usize, at: usize) {
+        let group = &self.plan.groups[g];
+        let (test, yes, no, members) = (group.test, group.yes, group.no, group.members.clone());
+        members.iter().for_each(|m| self.done[*m as usize] = true);
+        self.before(test, at);
+        let sides = members.iter().map(|m| match self.net.ops[*m as usize] {
+            Op::Choose(_, a, b) => (*m, a, b),
+            _ => unreachable!(),
+        });
+        let sides: Vec<(Id, Id, Id)> = sides.collect();
+        for (_, a, b) in &sides {
+            self.before(*a, at);
+            self.before(*b, at);
+        }
+        self.before_scope(yes, at);
+        self.before_scope(no, at);
+        let empty = |s: usize| !self.plan.scopes[s].ops.iter().any(|o| self.has_code(*o));
+        if members.len() < 4 && empty(yes) && empty(no) {
+            for (m, a, b) in sides {
+                self.get(a);
+                self.get(b);
+                self.get(test);
+                self.code.instruction(&I::Select);
+                self.code.instruction(&I::LocalSet(self.locals[m as usize]));
+            }
+            return;
+        }
+        self.get(test);
+        self.code.instruction(&I::If(BlockType::Empty));
+        self.scope(yes);
+        for (m, a, _) in &sides {
+            self.get(*a);
+            self.code.instruction(&I::LocalSet(self.locals[*m as usize]));
+        }
+        self.code.instruction(&I::Else);
+        self.scope(no);
+        for (m, _, b) in &sides {
+            self.get(*b);
+            self.code.instruction(&I::LocalSet(self.locals[*m as usize]));
+        }
+        self.code.instruction(&I::End);
     }
 }
 
@@ -198,7 +319,7 @@ pub fn wasm(net: &Net) -> (Vec<u8>, Places) {
     let locals: Vec<u32> = locals.collect();
     let last = local(ValTy::I32);
     let code = Function::new_with_locals_types(types);
-    let mut w = Writer { net, plan: plan(net), places: &places, locals, code };
+    let mut w = Writer { net, plan: plan(net), places: &places, locals, done: vec![false; net.ops.len()], code };
 
     for (i, (r, l)) in net.state.iter().zip(&state).enumerate() {
         w.code.instruction(&I::I32Const(0));
