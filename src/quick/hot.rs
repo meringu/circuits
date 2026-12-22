@@ -27,12 +27,14 @@ pub mod said {
     pub const END: i32 = 1;
     /// `enter` ends, and `why` has what it says.
     pub const LEAVE: i32 = 2;
-    /// The state is somewhere else in the program.
+    /// The state is somewhere else in the program, or for a part of the kernel, at some place where there can be another one.
     pub const ON: i32 = 3;
     /// The function in the slot `want` has no code yet.
     pub const MISSING: i32 = 4;
     /// The same, for an indirect call: `want` has the place and `shape` the rest of a `Target`.
     pub const MISSING_INDIRECT: i32 = 5;
+    /// The next instruction of the kernel is nothing for a part.
+    pub const STEP: i32 = 6;
 }
 
 /// More steps than that aren't put in one part.
@@ -52,6 +54,8 @@ pub enum Form {
     Function(Target),
     /// Its place, and how many items there are from the first local on
     Entry(u32, u32),
+    /// A place in the kernel. `kernel.rs` makes these.
+    Kernel(u64),
 }
 
 /// Reads the prepared code
@@ -261,7 +265,7 @@ struct Writer<'a> {
     slots: &'a mut dyn FnMut(Target) -> u32,
 }
 
-fn memory(offset: u64, align: u32) -> MemArg {
+pub fn memory(offset: u64, align: u32) -> MemArg {
     MemArg { offset, align, target: MemArgTarget::Memory(0), ordering: None }
 }
 
@@ -674,7 +678,9 @@ impl Blocks for Writer<'_> {
 
 /// The type of an `Entry`
 const ENTRY_TYPE: u32 = 0;
-const FIRST_TYPE: u32 = 1;
+/// The type of a part of the kernel
+pub const KERNEL_TYPE: u32 = 1;
+const FIRST_TYPE: u32 = 2;
 
 /// Makes a module with the function `part`, or nothing if the code there makes no sense. `slots` gives the number of the
 /// slot for a function that it calls.
@@ -682,6 +688,7 @@ pub fn part(units: &Units, form: Form, slots: &mut dyn FnMut(Target) -> u32) -> 
     let (start, height, params) = match form {
         Form::Function(t) => (t.at, t.link + 1, t.params),
         Form::Entry(at, height) => (at, height, 0),
+        Form::Kernel(pc) => return super::kernel::part(units, pc),
     };
     if height > 1000 || params > height {
         return None;
@@ -794,7 +801,7 @@ pub fn part(units: &Units, form: Form, slots: &mut dyn FnMut(Target) -> u32) -> 
     }
     let own = match form {
         Form::Function(t) => w.type_of(t.params, t.results),
-        Form::Entry(..) => ENTRY_TYPE,
+        _ => ENTRY_TYPE,
     };
     Some(Part { wasm: module(&w.types, own, &c.bytes), from })
 }
@@ -816,9 +823,10 @@ fn turns(blocks: &[Block]) -> HashMap<usize, i64> {
     turns
 }
 
-fn module(types: &[(u32, u32)], own: u32, body: &[u8]) -> Vec<u8> {
+pub fn module(types: &[(u32, u32)], own: u32, body: &[u8]) -> Vec<u8> {
     let mut all = TypeSection::new();
     all.ty().function([ValType::I32; 2], [ValType::I32]);
+    all.ty().function([], [ValType::I32]);
     for (params, results) in types {
         let mut from = vec![ValType::I32, ValType::I32, ValType::I64];
         let mut to = vec![ValType::I32];

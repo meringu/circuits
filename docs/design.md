@@ -80,13 +80,16 @@ This needs the number of results of each function, which `prepare` puts where th
 number in the unit before the code of a function and in the third of the four units of one that isn't prepared yet, and the
 upper 4 bits in the number of a type, where 15 means more than 14.
 
-Instructions of the kernel are still done one at a time, about 200 million in a second.
+The kernel gets the same, in `src/quick/kernel.rs`. A part of it has up to 400 instructions that are reached by jumps to a fixed
+place, and the registers are locals in it. At a call or a return it looks for a part at the new place in a table, and goes on
+there without coming back first. Control registers, devices, the upper half of signed products and
+atomic minimum and maximum are left to the interpreter, which does about 200 million instructions in a second.
 
 | seconds, 2026-12-22 | circuit | fast version |
 |---|---|---|
-| MuruOS to the prompt | 5.5 | 0.5 |
-| compile and run `hello.muru` | 15.5 | 1.0 |
-| the same again | 4.5 | 0.14 |
+| MuruOS to the prompt | 5.5 | 0.2 |
+| compile and run `hello.muru` | 15.5 | 0.43 |
+| the same again | 4.5 | 0.16 |
 | `sort` of 20,000 lines with `circuits start` | 17.0 | 0.11 |
 
 `src/both.rs` runs the circuit and the fast version together, and compares all registers and the stack of the program after every
@@ -94,7 +97,8 @@ instruction and every tick of a program. `--compare hardware/computer.muru` does
 its start over `ls /bin` and `seq 1 300 | grep 77` to `poweroff`: 70 million instructions, 1.4 million steps of
 programs and 10 interrupts (2026-12-22). `tests/riscv.rs` and `tests/program.rs` compare the official tests. That compares single
 steps. For the WebAssembly made from them, `tests/program.rs` runs the official tests again with all places compiled the first
-time, with and without interrupts.
+time, with and without interrupts. For the kernel, `tests/riscv.rs` does the same, and `tests/quick.rs` compares the state after 1500
+made-up programs with and without WebAssembly.
 
 ### Disk and network
 
@@ -201,8 +205,7 @@ aren't supported. `return_call_indirect` is a call and a return, so it uses the 
 
 ## Next
 
-1. **The kernel's code as WebAssembly too**, in the fast version.
-2. **A graphics processor** that runs one list of operations for many pixels at the same time, and a screen.
+1. **A graphics processor** that runs one list of operations for many pixels at the same time, and a screen.
 
 Each module can have a second version that is only fast, as the computer has: graphics given to the graphics card, for example.
 Tests compare it with the circuit. In a browser, the modules of the fast version could go to the browser's own engine.

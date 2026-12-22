@@ -1,7 +1,7 @@
-//! Runs what `hot.rs` makes, and keeps it. The memory of the computer is in the memory of these modules.
+//! Runs what `hot.rs` and `kernel.rs` make, and keeps it. The memory of the computer is in the memory of these modules.
 
 use super::hot::{Form, Part, Target, Units, part, said};
-use super::{INDIRECT, INDIRECT_ITEMS, RAM_AT, SLOT_ITEMS, SLOTS, Shared};
+use super::{INDIRECT, INDIRECT_ITEMS, JUMP_ITEMS, JUMPS, RAM_AT, SLOT_ITEMS, SLOTS, Shared};
 use crate::machine::{RAM, RAM_SIZE};
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -75,7 +75,11 @@ enum What {
     Entry(Entry),
     /// Its number in the table
     Function(u32),
+    /// Both
+    Kernel(Kernel, u32),
 }
+
+type Kernel = TypedFunc<(), i32>;
 
 /// A place in the code of a program
 struct Place {
@@ -85,6 +89,15 @@ struct Place {
     /// In which turn `entry` was found
     turn: u64,
     entry: Option<Entry>,
+}
+
+/// A place in the kernel
+#[derive(Clone)]
+struct KernelPlace {
+    pc: u64,
+    count: u32,
+    turn: u64,
+    part: Option<Kernel>,
 }
 
 pub enum Ran {
@@ -113,6 +126,9 @@ pub struct Engine {
     functions: u32,
     /// Changes when the code may be another one
     turn: u64,
+    /// The same for the kernel
+    kernel: Vec<KernelPlace>,
+    kernel_turn: u64,
     /// `HOT`, or less for tests
     hot: u32,
     /// Nothing if each part has to be there at once, so that everything happens again in the same way
@@ -147,6 +163,8 @@ impl Engine {
             targets: vec![],
             functions: 1,
             turn: 1,
+            kernel: vec![KernelPlace { pc: u64::MAX, count: 0, turn: 0, part: None }; PLACES],
+            kernel_turn: 1,
             hot,
             workers: threads.then(|| Workers::new(&engine)),
             engine,
@@ -178,6 +196,11 @@ impl Engine {
         let slots = SLOTS..SLOTS + self.targets.len() * 4;
         self.before_ram()[slots].fill(0);
         self.before_ram()[INDIRECT..INDIRECT + INDIRECT_ITEMS * 8].fill(0);
+    }
+
+    pub fn forget_kernel(&mut self) {
+        self.kernel_turn += 1;
+        self.before_ram()[JUMPS..JUMPS + JUMP_ITEMS * 16].fill(0);
     }
 
     /// Whether all that the program uses is in the memory of the computer. The parts don't look at that.
@@ -247,6 +270,39 @@ impl Engine {
         }
     }
 
+    /// Runs the part of the kernel for this place, if it has one or should get one now.
+    pub fn run_kernel(&mut self) -> Ran {
+        self.collect();
+        let pc = self.look().state.pc;
+        let (n, turn) = ((pc >> 1) as usize % PLACES, self.kernel_turn);
+        if self.kernel[n].pc != pc {
+            self.kernel[n] = KernelPlace { pc, count: 0, turn: 0, part: None };
+        }
+        if self.kernel[n].turn != turn {
+            self.kernel[n].count += 1;
+            if self.kernel[n].count < self.hot {
+                return Ran::Not;
+            }
+            let Some(what) = self.find(Form::Kernel(pc)) else {
+                self.kernel[n].count = self.hot / 2;
+                return Ran::Not;
+            };
+            self.kernel[n].turn = turn;
+            self.kernel[n].part = None;
+            if let Some(What::Kernel(part, number)) = what {
+                self.kernel[n].part = Some(part);
+                let item = JUMPS + (pc >> 1) as usize % JUMP_ITEMS * 16;
+                self.before_ram()[item..][..8].copy_from_slice(&pc.to_le_bytes());
+                self.before_ram()[item + 8..][..4].copy_from_slice(&number.to_le_bytes());
+            }
+        }
+        let Some(part) = &self.kernel[n].part else { return Ran::Not };
+        match part.call(&mut self.store, ()).unwrap_or_else(|e| panic!("a part at {pc:#x}: {e:?}")) {
+            said::STEP => Ran::Step,
+            _ => Ran::On,
+        }
+    }
+
     /// Takes what the other threads have compiled.
     fn collect(&mut self) {
         while let Some(workers) = self.workers.as_mut().filter(|w| !w.waiting.is_empty()) {
@@ -260,7 +316,8 @@ impl Engine {
     /// The part for this code, which is made if it isn't there yet. Nothing if that takes a while, and nothing inside if there
     /// can't be one.
     fn find(&mut self, form: Form) -> Option<Option<What>> {
-        let start = (self.look().state.code - RAM) as usize;
+        let kernel = matches!(form, Form::Kernel(_));
+        let start = if kernel { 0 } else { (self.look().state.code - RAM) as usize };
         // SAFETY: as above, and nothing writes to the memory while `units` is used.
         let units =
             Units { ram: unsafe { std::slice::from_raw_parts(self.base.add(RAM_AT), RAM_SIZE as usize) }, start };
@@ -292,8 +349,11 @@ impl Engine {
             }
             (None, _) => {
                 // It is about the code at its start, which could be another one later.
-                let (Form::Function(Target { at, .. }) | Form::Entry(at, _)) = form;
-                let first = (at..at + 4).filter_map(|at| units.get(at)).collect();
+                let at = match form {
+                    Form::Function(Target { at, .. }) | Form::Entry(at, _) => at,
+                    Form::Kernel(pc) => (pc.wrapping_sub(RAM) / 2) as u32,
+                };
+                let first = (at..at.saturating_add(4)).filter_map(|at| units.get(at)).collect();
                 Made { from: vec![(at, first)], what: None }
             }
         };
@@ -314,6 +374,9 @@ impl Engine {
         }
         self.table.set(&mut self.store, n as u64, Ref::Func(Some(function))).ok()?;
         self.functions += 1;
-        Some(What::Function(n))
+        Some(match form {
+            Form::Kernel(_) => What::Kernel(function.typed(&self.store).ok()?, n),
+            _ => What::Function(n),
+        })
     }
 }

@@ -26,6 +26,12 @@ fn quick() {
     official_tests(&|| Machine::quick(Clock::Instructions));
 }
 
+/// With code of its own for every place
+#[test]
+fn eager() {
+    official_tests(&Machine::eager);
+}
+
 fn official_tests(machine: &dyn Fn() -> Machine) {
     let folder = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut names: Vec<_> = std::fs::read_dir(folder.join("tests/riscv")).unwrap().map(|f| f.unwrap().path()).collect();

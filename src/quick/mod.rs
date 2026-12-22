@@ -7,6 +7,7 @@
 mod engine;
 mod flow;
 mod hot;
+mod kernel;
 mod riscv;
 mod short;
 mod steps;
@@ -107,13 +108,16 @@ struct Shared {
 
 // The places in that memory, in bytes. After `Shared` come the functions that were called through the table of a program, each
 // with its place and its number in the table of the engine, then those numbers for all other functions that are
-// called, and then the memory of the computer.
+// called. Then come the places in the kernel that have a part, each with its number in that table, and then the memory of the
+// computer.
 const INDIRECT: usize = 4096;
 const INDIRECT_ITEMS: usize = 4096;
 const SLOTS: usize = 1 << 16;
 const SLOT_ITEMS: usize = 1 << 17;
+const JUMPS: usize = SLOTS + SLOT_ITEMS * 4;
+const JUMP_ITEMS: usize = 4096;
 const RAM_AT: usize = 1 << 20;
-const _: () = assert!(size_of::<Shared>() <= INDIRECT && SLOTS + SLOT_ITEMS * 4 <= RAM_AT);
+const _: () = assert!(size_of::<Shared>() <= INDIRECT && JUMPS + JUMP_ITEMS * 16 <= RAM_AT);
 
 const KNOWN: usize = 1 << 14;
 
@@ -240,8 +244,9 @@ impl Quick {
     }
 
     /// The code may be another one now.
-    fn forget(&mut self) {
+    pub fn forget(&mut self) {
         self.known.iter_mut().for_each(|k| k.0 = NOWHERE);
+        self.engine.forget_kernel();
         self.forget_steps();
     }
 
@@ -364,7 +369,13 @@ impl Quick {
     }
 
     fn go(&mut self) -> Stop {
+        // An instruction with an answer from a device has to be done here.
+        let mut look = self.answers.is_empty();
         while self.engine.look().left > 0 {
+            let ran = if look { self.engine.run_kernel() } else { Ran::Not };
+            if let Ran::On = ran {
+                continue;
+            }
             let i = self.next();
             if i.what == What::Enter {
                 if let Some(why) = self.program() {
@@ -373,10 +384,13 @@ impl Quick {
                 }
                 continue;
             }
+            let pc = self.state().pc;
             let result = self.one();
             if let Err(Stop::Device(_) | Stop::Asleep) = result {
                 return result.unwrap_err();
             }
+            // After a jump, and after what a part couldn't do
+            look = matches!(ran, Ran::Step) || self.state().pc != pc.wrapping_add(i.size as u64);
             self.engine.shared().left -= 1;
             if let Err(stop) = result {
                 return stop;
