@@ -1,4 +1,6 @@
-use circuits::{fast::Fast, machine::Machine, open, run::Run, verilog::verilog, widths::widths};
+use circuits::{
+    fast::Fast, machine::Machine, network::Network, open, run::Run, verilog::verilog, virtio::Device, widths::widths,
+};
 use std::io::{IsTerminal, Read, Write};
 use std::path::Path;
 
@@ -7,8 +9,10 @@ const HELP: &str = "circuits: hardware written in Murulang
   circuits verilog FILE.muru       write it as Verilog
   circuits run FILE.muru [TICKS]   simulate it with all inputs 0, and show the state after each tick
   circuits speed FILE.muru [TICKS] how many ticks it does in a second, with all inputs 0
-  circuits boot FILE.muru PROGRAM [TICKS]  start a RISC-V program (ELF) on a computer, with the terminal as its serial port;
-                                   ctrl-] ends it
+  circuits boot FILE.muru PROGRAM [TICKS] [--disk IMAGE]... [--network]
+                                   start a RISC-V program (ELF) on a computer, with the terminal as its serial port;
+                                   ctrl-] ends it. IMAGE is a file with the contents of a disk. With --network, the program
+                                   can connect to all that this computer can, which it reaches itself at 10.0.2.2
   circuits start FILE.muru PROGRAM [ARGUMENTS]  run a WebAssembly program on a computer without an operating system. It can
                                    read its input and write, but has no files
   circuits size FILE.muru          how many operations, wires and bits of state it has";
@@ -48,10 +52,27 @@ fn work(args: &[String]) -> Result<(), String> {
             println!("{done} ticks in {time:.2} s: {:.1} million in a second", done as f64 / time / 1e6);
         }
         "boot" => {
-            let program = args.get(2).ok_or(HELP)?;
-            let most = args.get(3).map_or(Ok(u64::MAX), |n| n.parse()).map_err(|_| "TICKS has to be a number")?;
+            let (mut disks, mut network, mut rest) = (vec![], false, vec![]);
+            let mut given = args[2..].iter();
+            while let Some(arg) = given.next() {
+                match arg.as_str() {
+                    "--disk" => disks.push(given.next().ok_or("--disk needs a file")?),
+                    "--network" => network = true,
+                    a if a.starts_with("--") => return Err(HELP.into()),
+                    _ => rest.push(arg),
+                }
+            }
+            let program = rest.first().ok_or(HELP)?;
+            let most = rest.get(1).map_or(Ok(u64::MAX), |n| n.parse()).map_err(|_| "TICKS has to be a number")?;
             let mut machine = Machine::new(&net)?;
             machine.load(&std::fs::read(program).map_err(|e| format!("{program}: {e}"))?)?;
+            machine.plug(Device::random()?)?;
+            if network {
+                machine.plug(Device::card(Network::default()))?;
+            }
+            for disk in disks {
+                machine.plug(Device::disk(Path::new(disk))?)?;
+            }
             let raw = stty(&["-icanon", "-echo", "-isig", "-icrnl"]);
             let result = boot(&mut machine, most);
             if raw {

@@ -25,8 +25,8 @@ compares all outputs. `tests/fast.rs` does the same with the WebAssembly, and co
 
 `hardware/computer.muru` has the processor, 256 MB of memory from 0x80000000 and a clock with a timer at 0x02000000. A request
 for any other address goes out on a bus, and the output `pause` stops the simulation until something answers.
-`src/machine.rs` answers for a serial port at 0x10000000, the date at 0x101000 and the switch that turns the machine off at
-0x100000. The addresses are those of QEMU's `virt` machine, so that the same program runs on both.
+`src/machine.rs` answers for a serial port at 0x10000000, the date at 0x101000, the switch that turns the machine off at
+0x100000, and up to 8 virtio devices from 0x10001000 on. The addresses are those of QEMU's `virt` machine, so that the same program runs on both.
 
 `hardware/riscv/core.muru` is the processor: RV64IMAC, in machine mode only, without page tables. It keeps two words of 8
 bytes of code and reads the next one while nothing else uses the bus. Most instructions take one tick, a load two,
@@ -41,7 +41,7 @@ of its size is an error.
   cache and the 1024 items of the stack are read in the same tick, which the large memory blocks of an FPGA can't do.
 - The simulator does 15 to 22 million ticks in a second (2026-12-22, one core of ub01, with other work on the machine).
 
-MuruOS starts on it, from `cargo xtask kernel-riscv64` in its repository, with files in memory only. Seconds on 2026-12-22,
+MuruOS starts on it, from `cargo xtask kernel-riscv64` in its repository. With files in memory only, seconds on 2026-12-22,
 at 13 million ticks in a second for the second and third column:
 
 | | with an interpreter in the kernel | the first time | again |
@@ -57,6 +57,24 @@ The kernel keeps the prepared code of 4 MB of modules, which is why the second t
 
 The memory writes 8 bytes at once, after putting the new bytes among the old ones in the same tick. The memory blocks of
 an FPGA can't read and write like that, so the computer needs another memory there.
+
+### Disk and network
+
+`src/virtio.rs` has a disk, a network card and random numbers, as virtio 1.2 describes them with registers in memory. They are
+Rust and not circuits: they do a request between two ticks, and read and write the memory of the computer themselves. They
+don't interrupt the processor, because the computer has no interrupt controller. A program looks whether something is done, as
+MuruOS does.
+
+- `--disk IMAGE` is a file with the contents of a disk, and is locked while the computer uses it. MuruOS uses a disk only if it
+  starts with `MURUOS DISK` and a byte 3, so that it never writes over another one:
+  `truncate -s 256M home.img; printf 'MURUOS DISK\x03' | dd of=home.img conv=notrunc`.
+- `--network` puts a router at the other end of the cable, `src/network.rs`. It gives the computer the address 10.0.2.15, and
+  makes a connection of the simulator's own for each TCP connection and UDP port, so it needs no rights. 10.0.2.2 is the
+  computer that runs the simulator, with the ports that are open only to its own programs, and 10.0.2.3 is its DNS server.
+  Nobody can connect to the simulated computer. There is no IPv6, and only the router answers `ping`.
+
+`tests/virtio.rs` uses the registers and queues as a program does. With MuruOS, a file of 3 MB came over HTTP and onto the
+disk in 7.4 seconds, and `fetch https://example.com` took 3 (2026-12-22).
 
 ## WebAssembly as user mode
 
@@ -145,7 +163,7 @@ aren't supported. `return_call_indirect` is a call and a return, so it uses the 
 
 ## Next
 
-1. **A disk and a network card**, each a module on the bus.
+1. **A faster processor for the simulator**, compared step by step with the circuit, as described below.
 2. **A graphics processor** that runs one list of operations for many pixels at the same time, and a screen.
 
 Simulating each wire is slow. So each module can have a second version that is only fast: the processor turned into

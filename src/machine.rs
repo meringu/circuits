@@ -3,10 +3,15 @@
 
 use crate::fast::Fast;
 use crate::net::Net;
+use crate::virtio::{self, Device};
 use std::collections::VecDeque;
 
 pub const RAM: u64 = 0x8000_0000;
 pub const RAM_SIZE: u64 = 256 << 20;
+
+/// Where the virtio devices are, one after another. A program looks for 8.
+const VIRTIO: u64 = 0x1000_1000;
+const PLACES: usize = 8;
 
 /// What the processor wants from a device. `mask` has a bit for each byte of the 8 from `address & !7` on.
 #[derive(Debug, Clone, Copy)]
@@ -34,6 +39,7 @@ pub struct Machine {
     pub keys: VecDeque<u8>,
     /// The program has turned the machine off, with this status.
     pub off: Option<u32>,
+    devices: Vec<Device>,
 }
 
 impl Machine {
@@ -57,12 +63,22 @@ impl Machine {
             sent: vec![],
             keys: VecDeque::new(),
             off: None,
+            devices: vec![],
         })
     }
 
     pub fn ram(&mut self) -> &mut [u8] {
         let from = self.ram;
         &mut self.fast.bytes()[from..from + RAM_SIZE as usize]
+    }
+
+    /// Puts a virtio device in the next free place.
+    pub fn plug(&mut self, device: Device) -> Result<(), String> {
+        if self.devices.len() == PLACES {
+            return Err(format!("this computer has room for {PLACES} devices"));
+        }
+        self.devices.push(device);
+        Ok(())
     }
 
     /// Whether the processor waited for an interrupt in the last tick
@@ -108,7 +124,7 @@ impl Machine {
         Ok(())
     }
 
-    /// Runs for so many ticks, or until the program turns the machine off.
+    /// Runs for so many ticks, or until the program turns the machine off. The network is looked at once, at the end.
     pub fn run(&mut self, ticks: u64) {
         let end = self.ticks + ticks;
         while self.ticks < end && self.off.is_none() {
@@ -123,6 +139,8 @@ impl Machine {
             self.ticks += self.fast.run(1);
             self.fast.input(self.ready, 0);
         }
+        let ram = &mut self.fast.bytes()[self.ram..][..RAM_SIZE as usize];
+        self.devices.iter_mut().for_each(|d| d.poll(ram));
     }
 
     /// The answer to a read has the byte of `address & !7` lowest.
@@ -142,7 +160,16 @@ impl Machine {
                 }
                 0
             }
-            _ => 0,
+            at => {
+                let place = at.checked_sub(VIRTIO).map(|a| (a / virtio::STEP) as usize);
+                let Some(device) = place.and_then(|p| self.devices.get_mut(p)) else { return 0 };
+                if !r.write {
+                    return device.read(at % virtio::STEP);
+                }
+                let ram = &mut self.fast.bytes()[self.ram..][..RAM_SIZE as usize];
+                device.write(at % virtio::STEP, r.data, r.mask, ram);
+                0
+            }
         }
     }
 

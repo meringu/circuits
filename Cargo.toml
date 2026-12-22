@@ -11,10 +11,14 @@ members = ["prepare"]
 [dependencies]
 murulang = { git = "https://github.com/meringu/murulang", rev = "7c099ce33793cda4d899d31f7a5964b232569464" }
 prepare = { path = "prepare" }
+smoltcp = { version = "0.14", default-features = false, features = [
+    "std", "medium-ethernet", "proto-ipv4", "proto-dhcpv4", "socket-tcp", "auto-icmp-echo-reply",
+] }
 wasm-encoder = "0.264"
 wasmtime = { version = "51", default-features = false, features = ["cranelift", "runtime", "std"] }
 
 [dev-dependencies]
+smoltcp = { version = "0.14", default-features = false, features = ["socket-dhcpv4", "socket-udp"] }
 wast = "264"
 
 [profile.dev]

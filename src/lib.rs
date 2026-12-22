@@ -4,11 +4,13 @@
 pub mod fast;
 pub mod machine;
 pub mod net;
+pub mod network;
 pub mod program;
 pub mod run;
 mod unroll;
 pub mod value;
 pub mod verilog;
+pub mod virtio;
 pub mod wasi;
 pub mod wasm;
 pub mod widths;
