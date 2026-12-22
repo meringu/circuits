@@ -40,8 +40,8 @@ of its size is an error.
 - The simulator does about 28 million ticks in a second (2026-12-22, one core of ub01).
 
 MuruOS starts on it, from `cargo xtask kernel-riscv64` in its repository, with files in memory only. Measured on 2026-12-22,
-when MuruOS interprets its programs: 3 seconds to the prompt, 0.2 for `echo hi`, 2.6 for `seq 1 300 | grep 77`, and 76 to
-compile and run `hello.muru`.
+when MuruOS interprets its programs: 3 seconds to the prompt, 0.2 for `echo hi`, 1.7 for `ls /bin`, 2.6 for
+`seq 1 300 | grep 77` (5 in one of two runs), and 81 to 84 to compile and run `hello.muru`.
 
 The memory writes 8 bytes at once, after putting the new bytes among the old ones in the same tick. The memory blocks of
 an FPGA can't read and write like that, so the computer needs another memory there.

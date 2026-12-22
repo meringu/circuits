@@ -88,7 +88,8 @@ fn boot(machine: &mut Machine, most: u64) -> Result<(), String> {
     let start = std::time::Instant::now();
     let mut out = std::io::stdout();
     'on: while machine.off.is_none() && machine.ticks < most {
-        machine.run(100_000);
+        let (before, begun) = (machine.ticks, std::time::Instant::now());
+        machine.run(20_000);
         out.write_all(&machine.sent).and_then(|()| out.flush()).map_err(|e| e.to_string())?;
         machine.sent.clear();
         for key in keys.try_iter() {
@@ -97,10 +98,11 @@ fn boot(machine: &mut Machine, most: u64) -> Result<(), String> {
             }
             machine.keys.push_back(key);
         }
-        // A tick is 100 ns for the program. While it waits, its clock doesn't run ahead of the real one.
-        let clock = std::time::Duration::from_nanos(machine.ticks * 100);
+        // A tick is 100 ns for the program. While it waits, its clock goes as fast as the real one. While it works, its
+        // clock may run ahead, and that lead is never waited for.
         if machine.asleep() {
-            std::thread::sleep(clock.saturating_sub(start.elapsed()));
+            let passed = std::time::Duration::from_nanos((machine.ticks - before) * 100);
+            std::thread::sleep(passed.saturating_sub(begun.elapsed()));
         }
     }
     let (time, done) = (start.elapsed().as_secs_f64(), machine.register("core.done").unwrap_or(0));
