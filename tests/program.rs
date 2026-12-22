@@ -196,6 +196,17 @@ fn quick_official_with_interrupts() {
     official_tests(&quick, 60, &[]);
 }
 
+/// With code of its own for every place
+#[test]
+fn eager_official() {
+    official_tests(&Machine::eager, 0, &[]);
+}
+
+#[test]
+fn eager_official_with_interrupts() {
+    official_tests(&Machine::eager, 60, &[]);
+}
+
 /// These have no endless recursion, which takes the circuit millions of ticks.
 const SHORT: &[&str] = &[
     "address",

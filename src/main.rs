@@ -42,7 +42,7 @@ fn work(args: &[String]) -> Result<(), String> {
         "start" => {
             let (machine, rest) = match file.as_str() {
                 how @ ("--circuit" | "--compare") => (machine(how, args.get(2))?, &args[3..]),
-                _ => (Machine::quick(Clock::Instructions), &args[1..]),
+                _ => (Machine::quick(Clock::Real(Instant::now())), &args[1..]),
             };
             let program = rest.first().ok_or(HELP)?;
             let wasm = std::fs::read(program).map_err(|e| format!("{program}: {e}"))?;
@@ -116,7 +116,9 @@ fn begin(args: &[String]) -> Result<(), String> {
         stty(&["icanon", "echo", "isig", "icrnl"]);
     }
     result?;
-    std::process::exit(machine.off.unwrap_or(0) as i32);
+    let off = machine.off;
+    drop(machine);
+    std::process::exit(off.unwrap_or(0) as i32);
 }
 
 /// Changes the terminal, if there is one, and says whether it did.

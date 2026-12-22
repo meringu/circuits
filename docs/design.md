@@ -69,10 +69,32 @@ an FPGA can't read and write like that, so the computer needs another memory the
 - What a program uses, such as its memory and its stack, has to be in the memory of the computer. The circuit could also
   have it in a device.
 
+A place in a program that is reached 500 times becomes WebAssembly for the engine of the host, `src/quick/hot.rs`: all that
+can be reached from there without leaving the function. The stack items of the function are locals in it. It is left for
+calls of the kernel, errors and interrupts, and then writes the registers and the stack as the processor would have them.
+Calls between such functions are calls of the host. When `code` is written or `fence.i` done, each is used again only after
+a look whether its prepared code is still the same. With the real clock, four threads compile them while the program goes on.
+With the other clock the program waits for them, so that everything happens in the same way again.
+
+This needs the number of results of each function, which `prepare` puts where the processor doesn't look: `8000` and the
+number in the unit before the code of a function and in the third of the four units of one that isn't prepared yet, and the
+upper 4 bits in the number of a type, where 15 means more than 14.
+
+Instructions of the kernel are still done one at a time, about 200 million in a second.
+
+| seconds, 2026-12-22 | circuit | fast version |
+|---|---|---|
+| MuruOS to the prompt | 5.5 | 0.5 |
+| compile and run `hello.muru` | 15.5 | 1.0 |
+| the same again | 4.5 | 0.14 |
+| `sort` of 20,000 lines with `circuits start` | 17.0 | 0.11 |
+
 `src/both.rs` runs the circuit and the fast version together, and compares all registers and the stack of the program after every
 instruction and every tick of a program. `--compare hardware/computer.muru` does that for any program. MuruOS was compared from
 its start over `ls /bin` and `seq 1 300 | grep 77` to `poweroff`: 70 million instructions, 1.4 million steps of
-programs and 10 interrupts (2026-12-22). `tests/riscv.rs` and `tests/program.rs` compare the official tests.
+programs and 10 interrupts (2026-12-22). `tests/riscv.rs` and `tests/program.rs` compare the official tests. That compares single
+steps. For the WebAssembly made from them, `tests/program.rs` runs the official tests again with all places compiled the first
+time, with and without interrupts.
 
 ### Disk and network
 
@@ -179,9 +201,8 @@ aren't supported. `return_call_indirect` is a call and a return, so it uses the 
 
 ## Next
 
-1. **A faster processor for the simulator**, compared step by step with the circuit, as described below.
+1. **The kernel's code as WebAssembly too**, in the fast version.
 2. **A graphics processor** that runs one list of operations for many pixels at the same time, and a screen.
 
-Simulating each wire is slow. So each module can have a second version that is only fast: the processor turned into
-WebAssembly while it runs, user programs given to the browser's own WebAssembly engine, graphics given to the graphics card.
-Tests compare it with the circuit, step by step.
+Each module can have a second version that is only fast, as the computer has: graphics given to the graphics card, for example.
+Tests compare it with the circuit. In a browser, the modules of the fast version could go to the browser's own engine.

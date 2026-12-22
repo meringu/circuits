@@ -31,6 +31,11 @@ pub mod step {
     pub const CONST_64: u16 = 0x44;
 }
 
+/// Where the number of results is in the number of a type
+pub const RESULTS: u32 = 12;
+/// The unit before the code of a function has this and the number of its results.
+pub const HEADER: u16 = 0x8000;
+
 /// What a program calls the kernel for besides its imports, which have the lower numbers. Steps with floating-point numbers are `FLOAT` and their
 /// number in WebAssembly, and those that start with 0xfc are `FLOAT` and 0x100 and their second number.
 pub mod help {

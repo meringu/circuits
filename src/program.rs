@@ -221,11 +221,14 @@ impl Program {
         put_all(machine, LETTER + HAS_VALUE * 8, &[value.is_some() as u64, value.unwrap_or(0), share]);
         put_all(machine, LETTER + GO * 8, &[1]);
         let end = self.machine.ticks + 20_000_000_000;
+        // Short calls end soon after they are done, and long ones aren't stopped often.
+        let mut ticks = 500;
         while get(self.machine.look(), LETTER + GO * 8) != 0 {
             if self.machine.ticks > end {
                 return Err("it never ends".into());
             }
-            self.machine.run(500);
+            self.machine.run(ticks);
+            ticks = (ticks + ticks / 4).min(1_000_000);
         }
         let ram = self.machine.look();
         self.ticks += get(ram, LETTER + UNTIL * 8) - get(ram, LETTER + FROM * 8);

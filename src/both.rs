@@ -75,7 +75,7 @@ impl Both {
         let before = places.state(&mut circuit);
         Ok(Both {
             circuit,
-            quick: Quick::new(Clock::Instructions),
+            quick: Quick::new(Clock::Instructions, u32::MAX),
             before,
             places,
             written: vec![],

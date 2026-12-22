@@ -4,14 +4,19 @@
 //!
 //! What a program uses, such as its stack and its memory, has to be in the memory of the computer, not in a device.
 
+mod engine;
+mod flow;
+mod hot;
 mod riscv;
 mod short;
 mod steps;
 
 use crate::machine::{RAM, RAM_SIZE, Request};
+use engine::{Engine, Ran};
 use riscv::{Instruction, What, decode};
 use std::time::Instant;
 
+pub use engine::HOT;
 pub use short::expand;
 
 /// The state of the processor and the clock. Numbers of 32 bits and bits have the rest 0.
@@ -86,17 +91,39 @@ pub enum Clock {
     Real(Instant),
 }
 
+/// What the code that is made while the computer runs finds at the start of its memory
+#[repr(C)]
+#[derive(Default)]
+struct Shared {
+    state: State,
+    /// How many instructions and steps are left until it has to stop, which can become less than 0
+    left: i64,
+    /// What `enter` gives at the end
+    why: u64,
+    /// Which function has no code yet
+    want: u64,
+    shape: u64,
+}
+
+// The places in that memory, in bytes. After `Shared` come the functions that were called through the table of a program, each
+// with its place and its number in the table of the engine, then those numbers for all other functions that are
+// called, and then the memory of the computer.
+const INDIRECT: usize = 4096;
+const INDIRECT_ITEMS: usize = 4096;
+const SLOTS: usize = 1 << 16;
+const SLOT_ITEMS: usize = 1 << 17;
+const RAM_AT: usize = 1 << 20;
+const _: () = assert!(size_of::<Shared>() <= INDIRECT && SLOTS + SLOT_ITEMS * 4 <= RAM_AT);
+
 const KNOWN: usize = 1 << 14;
 
 pub struct Quick {
-    state: Box<State>,
-    ram: Vec<u8>,
+    engine: Engine,
     clock: Clock,
     /// The time and `mcycle` when `left` was `share`
     time: u64,
     ticks: u64,
     share: u64,
-    left: u64,
     /// What a device answered for the instruction that comes next, which can need two answers
     answers: Vec<u64>,
     used: usize,
@@ -131,16 +158,17 @@ fn put(ram: &mut [u8], at: u64, size: u8, value: u64) {
 const NOWHERE: u64 = u64::MAX;
 
 impl Quick {
-    pub fn new(clock: Clock) -> Quick {
+    /// `hot` is how often a program has to come to a place until that gets code of its own.
+    pub fn new(clock: Clock, hot: u32) -> Quick {
         let nothing = (NOWHERE, decode(0));
+        let mut engine = Engine::new(hot, matches!(clock, Clock::Real(_)));
+        engine.shared().state = State { pc: RAM, alarm: u64::MAX, ..State::default() };
         Quick {
-            state: Box::new(State { pc: RAM, alarm: u64::MAX, ..State::default() }),
-            ram: vec![0; RAM_SIZE as usize],
+            engine,
             clock,
             time: 0,
             ticks: 0,
             share: 0,
-            left: 0,
             answers: vec![],
             used: 0,
             look: false,
@@ -150,11 +178,11 @@ impl Quick {
     }
 
     pub fn state(&mut self) -> &mut State {
-        &mut self.state
+        &mut self.engine.shared().state
     }
 
     pub fn ram(&mut self) -> &mut [u8] {
-        &mut self.ram
+        self.engine.ram()
     }
 
     /// Where so many bytes are in `ram`, if all of them are
@@ -163,10 +191,15 @@ impl Quick {
         (place < RAM_SIZE && size <= RAM_SIZE - place).then_some(place)
     }
 
+    /// How many instructions were done since `time` and `ticks`
+    fn done(&self) -> u64 {
+        self.share.wrapping_sub(self.engine.look().left as u64)
+    }
+
     /// What `mtime` is
     pub fn now(&self) -> u64 {
         match self.clock {
-            Clock::Instructions => self.time.wrapping_add(self.share - self.left),
+            Clock::Instructions => self.time.wrapping_add(self.done()),
             Clock::Real(_) => self.time,
         }
     }
@@ -180,20 +213,20 @@ impl Quick {
     }
 
     pub fn ticks(&self) -> u64 {
-        self.ticks.wrapping_add(self.share - self.left)
+        self.ticks.wrapping_add(self.done())
     }
 
     pub fn set_ticks(&mut self, ticks: u64) {
-        self.ticks = ticks.wrapping_sub(self.share - self.left);
+        self.ticks = ticks.wrapping_sub(self.done());
     }
 
     /// The interrupts that wait, as in `mip`
     fn pending(&self) -> u64 {
-        (if self.now() >= self.state.alarm { 0x80 } else { 0 }) | self.state.software << 3
+        (if self.now() >= self.engine.look().state.alarm { 0x80 } else { 0 }) | self.engine.look().state.software << 3
     }
 
     fn waiting(&self) -> u64 {
-        self.pending() & self.state.enabled
+        self.pending() & self.engine.look().state.enabled
     }
 
     fn device(&mut self, r: Request) -> Result<u64, Stop> {
@@ -212,18 +245,20 @@ impl Quick {
         self.forget_steps();
     }
 
-    fn forget_steps(&mut self) {}
+    fn forget_steps(&mut self) {
+        self.engine.forget();
+    }
 
     /// The instruction at `pc`. There are only zeros outside of the memory.
     fn next(&mut self) -> Instruction {
-        let pc = self.state.pc;
+        let pc = self.state().pc;
         let place = (pc >> 1) as usize % KNOWN;
         let (at, instruction) = self.known[place];
         if at == pc {
             return instruction;
         }
-        let half = |at: u64| self.in_ram(at, 2).map_or(0, |at| get(&self.ram, at, 2)) as u32;
-        let instruction = decode(half(pc) | half(pc.wrapping_add(2)) << 16);
+        let half = |q: &mut Quick, at: u64| q.in_ram(at, 2).map_or(0, |at| get(q.ram(), at, 2)) as u32;
+        let instruction = decode(half(self, pc) | half(self, pc.wrapping_add(2)) << 16);
         self.known[place] = (pc, instruction);
         instruction
     }
@@ -244,7 +279,7 @@ impl Quick {
         let result = self.instruction(i);
         match result {
             Err(Stop::Device(_)) => return result,
-            Err(Stop::Error(cause, value)) => self.state.trap(cause, value),
+            Err(Stop::Error(cause, value)) => self.state().trap(cause, value),
             _ => {}
         }
         self.answers.clear();
@@ -283,9 +318,9 @@ impl Quick {
         if waiting == 0 {
             return;
         }
-        if self.state.on != 0 {
+        if self.state().on != 0 {
             let which = if waiting & 8 != 0 { 3 } else { 7 };
-            self.state.trap(1 << 63 | which, 0);
+            self.state().trap(1 << 63 | which, 0);
             return;
         }
         let i = self.next();
@@ -306,18 +341,21 @@ impl Quick {
                 self.interrupt();
             }
             self.share = left;
+            let s = self.state();
+            let (timer, alarm) = (s.enabled & 0x80 != 0, s.alarm);
             if let Clock::Instructions = self.clock
-                && self.state.enabled & 0x80 != 0
-                && self.state.alarm > self.time
+                && timer
+                && alarm > self.time
             {
-                self.share = left.min(self.state.alarm - self.time);
+                self.share = left.min(alarm - self.time);
             }
-            self.left = self.share;
+            self.engine.shared().left = self.share as i64;
             let stop = self.go();
-            let done = self.share - self.left;
-            left -= done;
+            let done = self.done();
+            // The code of programs counts several steps at once, so it can be a few more.
+            left = left.saturating_sub(done);
             (self.time, self.ticks) = (self.now(), self.ticks());
-            (self.share, self.left) = (0, 0);
+            (self.share, self.engine.shared().left) = (0, 0);
             if let Stop::Device(_) | Stop::Asleep = stop {
                 return (most - left, stop);
             }
@@ -326,17 +364,52 @@ impl Quick {
     }
 
     fn go(&mut self) -> Stop {
-        while self.left > 0 {
+        while self.engine.look().left > 0 {
+            let i = self.next();
+            if i.what == What::Enter {
+                if let Some(why) = self.program() {
+                    self.leave(i, why);
+                    return Stop::Look;
+                }
+                continue;
+            }
             let result = self.one();
             if let Err(Stop::Device(_) | Stop::Asleep) = result {
                 return result.unwrap_err();
             }
-            self.left -= 1;
+            self.engine.shared().left -= 1;
             if let Err(stop) = result {
                 return stop;
             }
         }
         Stop::End
+    }
+
+    /// Runs the program until `enter` ends, and gives what it says then, or until all steps are done.
+    fn program(&mut self) -> Option<u64> {
+        let hot = self.engine.usable();
+        let mut look = hot;
+        while self.engine.look().left > 0 {
+            if look {
+                match self.engine.run() {
+                    Ran::Not => {}
+                    Ran::On => continue,
+                    Ran::Leave(why) => return Some(why),
+                    // The next step has to be done here.
+                    Ran::Step => {}
+                }
+            }
+            let (at, fp) = (self.state().at, self.state().fp);
+            let result = self.step();
+            self.engine.shared().left -= 1;
+            if let Err(why) = result {
+                return Some(why);
+            }
+            // The start of a function, what comes after a call, and the start of a loop
+            let s = self.state();
+            look = hot && (s.fp != fp || s.at <= at);
+        }
+        None
     }
 
     /// Lets the clock go on while the processor waits. False if it goes on by itself.
@@ -348,6 +421,7 @@ impl Quick {
 
     /// How long until the timer, in steps of the clock
     pub fn until_alarm(&self) -> u64 {
-        if self.state.enabled & 0x80 == 0 { u64::MAX } else { self.state.alarm.saturating_sub(self.now()) }
+        let s = &self.engine.look().state;
+        if s.enabled & 0x80 == 0 { u64::MAX } else { s.alarm.saturating_sub(self.now()) }
     }
 }

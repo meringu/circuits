@@ -4,7 +4,7 @@
 use crate::both::Both;
 use crate::fast::Fast;
 use crate::net::Net;
-use crate::quick::{Clock, Quick, Stop};
+use crate::quick::{Clock, HOT, Quick, Stop};
 use crate::virtio::{self, Device};
 use std::collections::VecDeque;
 use std::ops::Range;
@@ -143,7 +143,12 @@ impl Machine {
 
     /// Does the same as the circuit, but faster.
     pub fn quick(clock: Clock) -> Machine {
-        Machine::with(Processor::Quick(Quick::new(clock)))
+        Machine::with(Processor::Quick(Quick::new(clock, HOT)))
+    }
+
+    /// The same, but everything that a program does gets code of its own the first time, to test that.
+    pub fn eager() -> Machine {
+        Machine::with(Processor::Quick(Quick::new(Clock::Instructions, 1)))
     }
 
     /// Simulates the circuit, and compares the other with it after every instruction.

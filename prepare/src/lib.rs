@@ -36,7 +36,7 @@ fn text(e: impl ToString) -> String {
 struct Type {
     params: u16,
     results: u16,
-    /// Equal types have the same number, which is never 0.
+    /// Equal types have the same number, which is never 0. The upper 4 bits are the number of results, or 15 for more.
     number: u16,
 }
 
@@ -164,7 +164,10 @@ impl Module {
                             known.len() - 1
                         });
                         let (params, results) = (ty.params().len() as u16, ty.results().len() as u16);
-                        let number = u16::try_from(number + 1).map_err(|_| "it has too many types")?;
+                        if number + 1 >= 1 << steps::RESULTS {
+                            return Err("it has too many types".into());
+                        }
+                        let number = (number as u16 + 1) | (results.min(15) << steps::RESULTS);
                         m.types.push(Type { params, results, number });
                     }
                 }
@@ -176,7 +179,8 @@ impl Module {
                         };
                         let (kind, missing) = (kind as usize, || format!("there is no `{}` in `{}`", i.name, i.module));
                         let number = number(i.module, i.name).ok_or_else(missing)?;
-                        let (params, results) = &known[m.types[kind].number as usize - 1];
+                        let (params, results) =
+                            &known[(m.types[kind].number & ((1 << steps::RESULTS) - 1)) as usize - 1];
                         let result = match results[..] {
                             [] => 0,
                             [ValType::I64 | ValType::F64] => 64,
@@ -321,9 +325,15 @@ impl Module {
 
     /// The code starts with four units for each function, which go to the function once it is prepared.
     fn stubs(&mut self) {
-        let lazy = [step::HOST, help::PREPARE, 0, 0];
-        let all: Vec<u16> = self.functions.iter().flat_map(|_| lazy).collect();
+        let lazy = |f: &Function| [step::HOST, help::PREPARE, self.header(f), 0];
+        let all: Vec<u16> = self.functions.iter().flat_map(lazy).collect();
         self.add(&all);
+    }
+
+    /// What says how many results a function has: before its code, and in the third unit while it isn't prepared. The
+    /// processor doesn't need it, but a faster version of it does.
+    fn header(&self, f: &Function) -> u16 {
+        steps::HEADER | self.types[f.kind].results
     }
 
     /// Adds to the code, and says where.
@@ -400,6 +410,7 @@ impl Module {
             units
         };
         let place = self.functions[function as usize].locals as u16 + 1;
+        self.add(&[self.header(&self.functions[function as usize])]);
         let at = self.add(&units);
         self.room.units = units;
         let from = stub(function);
