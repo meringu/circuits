@@ -1,0 +1,82 @@
+# The instructions of 16 bits, each turned into the one of 32 bits that does the same. What isn't an instruction gives 0.
+
+export expand : i32 -> i32
+expand(c) =
+  full = (c >> 7) & 31
+  other = (c >> 2) & 31
+  a = 8 + ((c >> 7) & 7)
+  b = 8 + ((c >> 2) & 7)
+  six = signed(((c >> 7) & 0x20) | other, 6)
+  shift = ((c >> 7) & 0x20) | other
+  word = ((c >> 7) & 0x38) | ((c >> 4) & 4) | ((c << 1) & 0x40)
+  double = ((c >> 7) & 0x38) | ((c << 1) & 0xc0)
+  match ((c & 3) << 3) | ((c >> 13) & 7)
+    0 -> stack_address(((c >> 7) & 0x30) | ((c >> 1) & 0x3c0) | ((c >> 4) & 4) | ((c >> 2) & 8), b)
+    2 -> immediate(word, a, 2, b, 0x03)
+    3 -> immediate(double, a, 3, b, 0x03)
+    6 -> store(word, b, a, 2)
+    7 -> store(double, b, a, 3)
+    8 -> immediate(six, full, 0, full, 0x13)
+    9 -> if full == 0 then 0 else immediate(six, full, 0, full, 0x1b)
+    10 -> immediate(six, 0, 0, full, 0x13)
+    11 -> if six == 0 then 0 else if full == 2 then move_stack(c) else (six << 12) | (full << 7) | 0x37
+    12 -> arithmetic(c, a, b, six, shift)
+    13 -> jump(c)
+    14 -> branch(c, a, 0)
+    15 -> branch(c, a, 1)
+    16 -> immediate(shift, full, 1, full, 0x13)
+    18 -> if full == 0 then 0 else immediate(((c >> 7) & 0x20) | ((c >> 2) & 0x1c) | ((c << 4) & 0xc0), 2, 2, full, 0x03)
+    19 -> if full == 0 then 0 else immediate(((c >> 7) & 0x20) | ((c >> 2) & 0x18) | ((c << 4) & 0x1c0), 2, 3, full, 0x03)
+    20 -> registers((c >> 12) & 1, full, other)
+    22 -> store(((c >> 7) & 0x3c) | ((c >> 1) & 0xc0), other, 2, 2)
+    23 -> store(((c >> 7) & 0x38) | ((c >> 1) & 0x1c0), other, 2, 3)
+    _ -> 0
+
+signed(n, bits) = (n << (32 - bits)) >> (32 - bits)
+
+immediate(n, from, what, to, kind) = (n << 20) | (from << 15) | (what << 12) | (to << 7) | kind
+
+store(n, value, base, what) =
+  ((n >> 5) << 25) | (value << 20) | (base << 15) | (what << 12) | ((n & 31) << 7) | 0x23
+
+two(high, b, a, what, to, kind) = (high << 25) | (b << 20) | (a << 15) | (what << 12) | (to << 7) | kind
+
+stack_address(0, _) = 0
+stack_address(n, to) = immediate(n, 2, 0, to, 0x13)
+
+move_stack(c) =
+  n = ((c >> 3) & 0x200) | ((c >> 2) & 0x10) | ((c << 1) & 0x40) | ((c << 4) & 0x180) | ((c << 3) & 0x20)
+  immediate(signed(n, 10), 2, 0, 2, 0x13)
+
+arithmetic(c, a, b, six, shift) =
+  match (c >> 10) & 3
+    0 -> immediate(shift, a, 5, a, 0x13)
+    1 -> immediate(shift | 0x400, a, 5, a, 0x13)
+    2 -> immediate(six, a, 7, a, 0x13)
+    _ ->
+      match ((c >> 10) & 4) | ((c >> 5) & 3)
+        0 -> two(0x20, b, a, 0, a, 0x33)
+        1 -> two(0, b, a, 4, a, 0x33)
+        2 -> two(0, b, a, 6, a, 0x33)
+        3 -> two(0, b, a, 7, a, 0x33)
+        4 -> two(0x20, b, a, 0, a, 0x3b)
+        5 -> two(0, b, a, 0, a, 0x3b)
+        _ -> 0
+
+jump(c) =
+  low = ((c >> 7) & 0x10) | ((c >> 2) & 0xe) | ((c << 3) & 0x20)
+  high = ((c >> 1) & 0x340) | ((c << 2) & 0x400) | ((c << 1) & 0x80)
+  n = signed(((c >> 1) & 0x800) | low | high, 12)
+  ((n >> 20) << 31) | ((n & 0x7fe) << 20) | ((n & 0x800) << 9) | (n & 0xff000) | 0x6f
+
+branch(c, a, what) =
+  low = ((c >> 7) & 0x18) | ((c >> 2) & 6) | ((c << 3) & 0x20)
+  n = signed(((c >> 4) & 0x100) | ((c << 1) & 0xc0) | low, 9)
+  ((n >> 12) << 31) | ((n & 0x7e0) << 20) | (a << 15) | (what << 12) | ((n & 0x1e) << 7) | ((n & 0x800) >> 4) | 0x63
+
+registers(0, 0, _) = 0
+registers(0, a, 0) = immediate(0, a, 0, 0, 0x67)
+registers(0, to, b) = two(0, b, 0, 0, to, 0x33)
+registers(_, 0, 0) = 0x00100073
+registers(_, a, 0) = immediate(0, a, 0, 1, 0x67)
+registers(_, to, b) = two(0, b, to, 0, to, 0x33)

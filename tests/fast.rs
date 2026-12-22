@@ -7,6 +7,9 @@ use std::path::Path;
 fn every_circuit_is_the_same_as_webassembly() {
     for file in std::fs::read_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("hardware")).unwrap() {
         let path = file.unwrap().path();
+        if path.is_dir() {
+            continue;
+        }
         let net = open(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         let (mut slow, mut fast) = (Run::new(&net), Fast::new(&net).unwrap());
         let mut seed = 0x9e37_79b9_7f4a_7c15u64;

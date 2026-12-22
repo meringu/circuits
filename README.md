@@ -26,11 +26,13 @@ gives what to store next and the outputs. No line says how many wires a number n
 cargo run -- run hardware/counter.muru       # simulate it
 cargo run -- verilog hardware/counter.muru   # write it as Verilog
 cargo run --release -- speed hardware/counter.muru   # how many ticks it does in a second
+cargo run --release -- boot hardware/computer.muru program.elf   # start a RISC-V program
 cargo run -- size hardware/counter.muru      # operations, wires, bits of state
 cargo test                                   # needs Icarus Verilog (iverilog)
 ```
 
-The goal is a computer that starts [MuruOS](https://muruos.henare.dev), with a processor that runs WebAssembly programs
-without an interpreter. [docs/design.md](docs/design.md) says how, and which parts exist.
+`hardware/computer.muru` is a computer with a 64-bit RISC-V processor. It runs compiled C programs, and passes 102 of the 105
+official tests in `tests/riscv`. The goal is that it starts [MuruOS](https://muruos.henare.dev), and that its processor runs
+WebAssembly programs without an interpreter. [docs/design.md](docs/design.md) says how, and what is missing.
 
 The first version, from 2015, was a Ruby gem. It is in the history up to `d458865`.

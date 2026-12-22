@@ -2,6 +2,7 @@
 //! for the tools that make chips and program FPGAs.
 
 pub mod fast;
+pub mod machine;
 pub mod net;
 pub mod run;
 mod unroll;

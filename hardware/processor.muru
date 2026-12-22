@@ -1,0 +1,13 @@
+# The processor alone, with its bus on the outside.
+
+import "riscv/core.muru"
+
+type Out = Out(regs : core.Write, bus : core.Request, asleep : bool)
+
+export start : core.State
+start = core.begin(0x80000000)
+
+export step : (core.State, core.In) -> (core.State, Out)
+step(s, in) =
+  (next, out) = core.step(s, in)
+  (next, Out(out.regs, core.ask(s), out.asleep))

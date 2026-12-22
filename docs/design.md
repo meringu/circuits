@@ -22,17 +22,34 @@ compares all outputs. `tests/fast.rs` does the same with the WebAssembly, and co
 
 ## The computer
 
-Not built yet, in the order planned:
+`hardware/computer.muru` has the processor, 256 MB of memory from 0x80000000 and a clock with a timer at 0x02000000. A request
+for any other address goes out on a bus, and the output `pause` stops the simulation until something answers.
+`src/machine.rs` answers for a serial port at 0x10000000 and the switch that turns the machine off at 0x100000. The
+addresses are those of QEMU's `virt` machine, so that the same program runs on both.
 
-1. **A RISC-V processor**, RV64IMAC, for the kernel. It has the memory map of QEMU's `virt` machine, so that the same kernel
-   runs in QEMU, and the two can be compared.
-2. **MuruOS on it**, with a serial port, a clock, a disk and a network card. Each is a module of its own.
-3. **WebAssembly as user mode.** The processor has a second decoder. An instruction of the kernel starts or continues a
+`hardware/riscv/core.muru` is the processor: RV64IMAC, in machine mode only, without page tables. It keeps two words of 8
+bytes of code and reads the next one while nothing else uses the bus. Most instructions take one tick, a load two,
+multiplying three, and dividing up to 66. `fence.i` drops the two words. A load or store at an address that isn't a multiple
+of its size is an error.
+
+- `tests/riscv.rs` runs the official tests in `tests/riscv`: 102 of 105 pass, and the file says why the other three are left out.
+- `hardware/processor.muru` is the processor without the computer. `tests/verilog.rs` compares it with its Verilog on random
+  inputs, which are seldom valid programs. No program has been run on the Verilog yet.
+- On an ECP5-85, Yosys and nextpnr need 10,400 lookup tables for it, and estimate 21 MHz. No FPGA has been tried.
+- The simulator does about 9 million ticks in a second (2026-12-22, one core of ub01).
+
+The memory writes 8 bytes at once, after putting the new bytes among the old ones in the same tick. The memory blocks of
+an FPGA can't read and write like that, so the computer needs another memory there.
+
+## Next
+
+1. **MuruOS on it**: a disk, a network card and a clock with the date, each a module on the bus. And a faster simulator.
+2. **WebAssembly as user mode.** The processor has a second decoder. An instruction of the kernel starts or continues a
    program. A call of an imported function, an error such as a division by zero, and the clock's interrupt go back to the
    kernel. Each load and store adds the start of the program's memory and compares with its end, so programs are kept
    apart without page tables. When the kernel loads a program, it writes the numbers in the code with a fixed length and
    puts the target into each branch. The steps `local.get`, `local.get`, `i32.add`, `local.set` are done as one.
-4. **A graphics processor** that runs one list of operations for many pixels at the same time, and a screen.
+3. **A graphics processor** that runs one list of operations for many pixels at the same time, and a screen.
 
 Simulating each wire is slow. So each module can have a second version that is only fast: the processor turned into
 WebAssembly while it runs, user programs given to the browser's own WebAssembly engine, graphics given to the graphics card.

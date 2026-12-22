@@ -131,7 +131,7 @@ impl Net {
         match self.ops[test as usize] {
             Op::Const(0) => b,
             Op::Const(_) => a,
-            Op::One(op::I32_EQZ | op::I64_EQZ, x) => self.choose(x, b, a),
+            Op::One(op::I32_EQZ, x) => self.choose(x, b, a),
             _ => self.push(Op::Choose(test, a, b), self.types[a as usize]),
         }
     }
