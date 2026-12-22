@@ -1,10 +1,13 @@
-//! What is around `hardware/computer.muru`: a program in its memory, and devices on its bus, at the addresses of QEMU's
+//! What is around `hardware/computer.muru`, or the faster version of it: a program in its memory, and devices on its bus, at the addresses of QEMU's
 //! `virt` machine.
 
+use crate::both::Both;
 use crate::fast::Fast;
 use crate::net::Net;
+use crate::quick::{Clock, Quick, Stop};
 use crate::virtio::{self, Device};
 use std::collections::VecDeque;
+use std::ops::Range;
 
 pub const RAM: u64 = 0x8000_0000;
 pub const RAM_SIZE: u64 = 256 << 20;
@@ -14,7 +17,7 @@ const VIRTIO: u64 = 0x1000_1000;
 const PLACES: usize = 8;
 
 /// What the processor wants from a device. `mask` has a bit for each byte of the 8 from `address & !7` on.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Request {
     pub write: bool,
     pub address: u64,
@@ -22,16 +25,105 @@ pub struct Request {
     pub mask: u8,
 }
 
-pub struct Machine {
+/// The computer as a circuit
+pub struct Circuit {
     fast: Fast,
     ram: usize,
     registers: Vec<String>,
+    memories: Vec<String>,
     /// The places of the inputs and outputs that are used here
     ready: usize,
     answer: usize,
     pause: usize,
     asleep: usize,
     bus: [usize; 4],
+}
+
+impl Circuit {
+    pub fn new(net: &Net) -> Result<Circuit, String> {
+        let input =
+            |n: &str| net.inputs.iter().position(|i| i.name == n).ok_or(format!("this computer has no input `{n}`"));
+        let output =
+            |n: &str| net.outputs.iter().position(|o| o.name == n).ok_or(format!("this computer has no output `{n}`"));
+        let fast = Fast::new(net)?;
+        let ram = net.memories.iter().position(|m| m.name == "ram").ok_or("this computer has no memory `ram`")?;
+        Ok(Circuit {
+            ram: fast.places.memories[ram].0,
+            fast,
+            registers: net.state.iter().map(|r| r.name.clone()).collect(),
+            memories: net.memories.iter().map(|m| m.name.clone()).collect(),
+            ready: input("device.ready")?,
+            answer: input("device.data")?,
+            pause: output("pause")?,
+            asleep: output("asleep")?,
+            bus: [output("bus.write")?, output("bus.address")?, output("bus.data")?, output("bus.mask")?],
+        })
+    }
+
+    pub fn ram(&mut self) -> &mut [u8] {
+        let from = self.ram;
+        &mut self.fast.bytes()[from..from + RAM_SIZE as usize]
+    }
+
+    /// Where a register of the circuit is, by its name
+    pub fn register(&self, name: &str) -> Option<usize> {
+        self.registers.iter().position(|r| r == name).map(|i| self.fast.places.state + i * 8)
+    }
+
+    /// Where the first item of a memory is
+    pub fn memory(&self, name: &str) -> Option<usize> {
+        self.memories.iter().position(|m| m == name).map(|i| self.fast.places.memories[i].0)
+    }
+
+    pub fn get(&mut self, at: usize) -> u64 {
+        self.fast.get(at)
+    }
+
+    /// What the circuit wants from a device after a tick
+    pub fn request(&mut self) -> Option<Request> {
+        if self.fast.output(self.pause) & 1 == 0 {
+            return None;
+        }
+        let [write, address, data, mask] = self.bus.map(|o| self.fast.output(o));
+        Some(Request { write: write & 1 != 0, address, data, mask: mask as u8 })
+    }
+
+    /// Whether the processor waited for an interrupt in the last tick
+    pub fn asleep(&mut self) -> bool {
+        self.fast.output(self.asleep) & 1 != 0
+    }
+
+    /// Does up to so many ticks, and stops early if it wants something from a device. Gives how many it did.
+    pub fn run(&mut self, ticks: u64) -> u64 {
+        self.fast.run(ticks)
+    }
+
+    /// Does the tick in which the device answers.
+    pub fn answer(&mut self, value: u64) {
+        self.fast.input(self.ready, 1);
+        self.fast.input(self.answer, value);
+        self.fast.run(1);
+        self.fast.input(self.ready, 0);
+    }
+}
+
+/// What does the instructions: the circuit, or the same written to be fast
+enum Processor {
+    Circuit(Circuit),
+    Quick(Quick),
+    Both(Box<Both>),
+}
+
+fn ram(processor: &mut Processor) -> &mut [u8] {
+    match processor {
+        Processor::Circuit(c) => c.ram(),
+        Processor::Quick(q) => q.ram(),
+        Processor::Both(b) => b.part(0..RAM_SIZE as usize),
+    }
+}
+
+pub struct Machine {
+    processor: Processor,
     pub ticks: u64,
     /// What the serial port has sent
     pub sent: Vec<u8>,
@@ -39,37 +131,57 @@ pub struct Machine {
     pub keys: VecDeque<u8>,
     /// The program has turned the machine off, with this status.
     pub off: Option<u32>,
+    asleep: bool,
     devices: Vec<Device>,
 }
 
 impl Machine {
+    /// Simulates the circuit.
     pub fn new(net: &Net) -> Result<Machine, String> {
-        let input =
-            |n: &str| net.inputs.iter().position(|i| i.name == n).ok_or(format!("this computer has no input `{n}`"));
-        let output =
-            |n: &str| net.outputs.iter().position(|o| o.name == n).ok_or(format!("this computer has no output `{n}`"));
-        let fast = Fast::new(net)?;
-        let ram = net.memories.iter().position(|m| m.name == "ram").ok_or("this computer has no memory `ram`")?;
-        Ok(Machine {
-            ram: fast.places.memories[ram].0,
-            fast,
-            registers: net.state.iter().map(|r| r.name.clone()).collect(),
-            ready: input("device.ready")?,
-            answer: input("device.data")?,
-            pause: output("pause")?,
-            asleep: output("asleep")?,
-            bus: [output("bus.write")?, output("bus.address")?, output("bus.data")?, output("bus.mask")?],
-            ticks: 0,
-            sent: vec![],
-            keys: VecDeque::new(),
-            off: None,
-            devices: vec![],
-        })
+        Ok(Machine::with(Processor::Circuit(Circuit::new(net)?)))
+    }
+
+    /// Does the same as the circuit, but faster.
+    pub fn quick(clock: Clock) -> Machine {
+        Machine::with(Processor::Quick(Quick::new(clock)))
+    }
+
+    /// Simulates the circuit, and compares the other with it after every instruction.
+    pub fn both(net: &Net) -> Result<Machine, String> {
+        Ok(Machine::with(Processor::Both(Box::new(Both::new(Circuit::new(net)?)?))))
+    }
+
+    /// How many instructions, steps of programs and interrupts were compared
+    pub fn compared(&self) -> Option<[u64; 3]> {
+        match &self.processor {
+            Processor::Both(b) => Some(b.counts),
+            _ => None,
+        }
+    }
+
+    fn with(processor: Processor) -> Machine {
+        let (sent, keys, devices) = (vec![], VecDeque::new(), vec![]);
+        Machine { processor, ticks: 0, sent, keys, off: None, asleep: false, devices }
     }
 
     pub fn ram(&mut self) -> &mut [u8] {
-        let from = self.ram;
-        &mut self.fast.bytes()[from..from + RAM_SIZE as usize]
+        ram(&mut self.processor)
+    }
+
+    /// A part of the memory. That is the same as `ram`, but takes less time if two processors are compared.
+    pub fn part(&mut self, part: Range<usize>) -> &mut [u8] {
+        match &mut self.processor {
+            Processor::Both(b) => b.part(part),
+            p => &mut ram(p)[part],
+        }
+    }
+
+    /// The memory, only to read
+    pub fn look(&mut self) -> &[u8] {
+        match &mut self.processor {
+            Processor::Both(b) => b.circuit.ram(),
+            p => ram(p),
+        }
     }
 
     /// Puts a virtio device in the next free place.
@@ -81,16 +193,31 @@ impl Machine {
         Ok(())
     }
 
-    /// Whether the processor waited for an interrupt in the last tick
-    pub fn asleep(&mut self) -> bool {
-        self.fast.output(self.asleep) & 1 != 0
+    /// Whether the processor waited for an interrupt at the end
+    pub fn asleep(&self) -> bool {
+        self.asleep
     }
 
-    /// What a register of the circuit holds, by its name.
-    pub fn register(&mut self, name: &str) -> Option<u64> {
-        let i = self.registers.iter().position(|r| r == name)?;
-        let at = self.fast.places.state + i * 8;
-        Some(self.fast.get(at))
+    /// How many steps of the clock are left until the timer wakes the processor, if that is known
+    pub fn until_alarm(&self) -> Option<u64> {
+        match &self.processor {
+            Processor::Quick(q) => Some(q.until_alarm()),
+            _ => None,
+        }
+    }
+
+    /// How many instructions it has done, and what helps to find an error: `pc`, `mepc`, `mcause` and `mtval`
+    pub fn state(&mut self) -> (u64, [u64; 4]) {
+        let c = match &mut self.processor {
+            Processor::Circuit(c) => c,
+            Processor::Both(b) => &mut b.circuit,
+            Processor::Quick(q) => {
+                let s = q.state();
+                return (s.done, [s.pc, s.back, s.cause, s.value]);
+            }
+        };
+        let mut get = |n: &str| c.register(&format!("core.{n}")).map_or(0, |at| c.get(at));
+        (get("done"), ["pc", "control.back", "control.cause", "control.value"].map(get))
     }
 
     /// Copies the parts of an ELF file to where they belong.
@@ -124,23 +251,59 @@ impl Machine {
         Ok(())
     }
 
-    /// Runs for so many ticks, or until the program turns the machine off. The network is looked at once, at the end.
+    /// Runs for so many ticks, or until the program turns the machine off. The network is looked at once, at the end. The
+    /// fast processor counts instructions instead of ticks. If its clock is the real one, it also ends when it has to wait.
     pub fn run(&mut self, ticks: u64) {
         let end = self.ticks + ticks;
         while self.ticks < end && self.off.is_none() {
-            self.ticks += self.fast.run(end - self.ticks);
-            if self.fast.output(self.pause) & 1 == 0 {
-                continue;
+            let left = end - self.ticks;
+            let request = match &mut self.processor {
+                Processor::Circuit(c) => {
+                    self.ticks += c.run(left);
+                    self.asleep = c.asleep();
+                    c.request()
+                }
+                Processor::Both(b) => {
+                    self.ticks += b.run(left);
+                    self.asleep = b.circuit.asleep();
+                    b.circuit.request()
+                }
+                Processor::Quick(q) => {
+                    let (done, stop) = q.run(left);
+                    self.ticks += done;
+                    self.asleep = matches!(stop, Stop::Asleep);
+                    match stop {
+                        Stop::Asleep => {
+                            let waits = (left - done).min(q.until_alarm().max(1));
+                            if !q.sleep(waits) {
+                                break;
+                            }
+                            self.ticks += waits;
+                            None
+                        }
+                        Stop::Device(r) => Some(r),
+                        _ => None,
+                    }
+                }
+            };
+            let Some(request) = request else { continue };
+            let answer = self.device(request);
+            match &mut self.processor {
+                Processor::Circuit(c) => {
+                    c.answer(answer);
+                    self.ticks += 1;
+                }
+                Processor::Both(b) => {
+                    b.answer(answer);
+                    self.ticks += 1;
+                }
+                Processor::Quick(q) => q.answer(answer),
             }
-            let [write, address, data, mask] = self.bus.map(|o| self.fast.output(o));
-            let answer = self.device(Request { write: write & 1 != 0, address, data, mask: mask as u8 });
-            self.fast.input(self.ready, 1);
-            self.fast.input(self.answer, answer);
-            self.ticks += self.fast.run(1);
-            self.fast.input(self.ready, 0);
         }
-        let ram = &mut self.fast.bytes()[self.ram..][..RAM_SIZE as usize];
-        self.devices.iter_mut().for_each(|d| d.poll(ram));
+        if !self.devices.is_empty() {
+            let ram = ram(&mut self.processor);
+            self.devices.iter_mut().for_each(|d| d.poll(ram));
+        }
     }
 
     /// The answer to a read has the byte of `address & !7` lowest.
@@ -166,8 +329,7 @@ impl Machine {
                 if !r.write {
                     return device.read(at % virtio::STEP);
                 }
-                let ram = &mut self.fast.bytes()[self.ram..][..RAM_SIZE as usize];
-                device.write(at % virtio::STEP, r.data, r.mask, ram);
+                device.write(at % virtio::STEP, r.data, r.mask, ram(&mut self.processor));
                 0
             }
         }

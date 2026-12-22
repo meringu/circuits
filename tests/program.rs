@@ -1,6 +1,7 @@
-//! The official tests of WebAssembly (github.com/WebAssembly/testsuite), as programs on `hardware/computer.muru`.
+//! The official tests of WebAssembly (github.com/WebAssembly/testsuite), as programs on `hardware/computer.muru`
+//! and on the fast processor.
 
-use circuits::{machine::Machine, net::Net, open, program::Program};
+use circuits::{machine::Machine, open, program::Program, quick::Clock};
 use prepare::Module;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -97,8 +98,8 @@ impl Tests {
         *self.left_out.entry(why.into()).or_default() += 1;
     }
 
-    fn module(&mut self, name: &str, bytes: Vec<u8>, net: &Net, share: u64) {
-        let machine = self.program.take().map_or_else(|| Machine::new(net).unwrap(), |p| p.machine);
+    fn module(&mut self, name: &str, bytes: Vec<u8>, new: &dyn Fn() -> Machine, share: u64) {
+        let machine = self.program.take().map_or_else(new, |p| p.machine);
         let print = |module: &str, name: &str| (module == "spectest" && name.starts_with("print")).then_some(0);
         let program = Module::new(bytes, &print).and_then(|m| Program::new(machine, m));
         match program {
@@ -118,9 +119,8 @@ impl Tests {
 }
 
 /// With a share, the timer stops the program again and again after so many ticks.
-fn official_tests(share: u64, only: &[&str]) {
+fn official_tests(new: &dyn Fn() -> Machine, share: u64, only: &[&str]) {
     let folder = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let net = open(&folder.join("hardware/computer.muru")).unwrap_or_else(|e| panic!("{e}"));
     let mut files: Vec<_> = std::fs::read_dir(folder.join("tests/wasm")).unwrap().map(|f| f.unwrap().path()).collect();
     files.retain(|f| f.extension().is_some_and(|e| e == "wast"));
     files.retain(|f| only.is_empty() || only.contains(&f.file_stem().unwrap().to_str().unwrap()));
@@ -136,7 +136,7 @@ fn official_tests(share: u64, only: &[&str]) {
         for d in wast.directives {
             let name = format!("{file}:{}", d.span().linecol_in(&text).0 + 1);
             match d {
-                WastDirective::Module(mut m) => t.module(&name, m.encode().unwrap(), &net, share),
+                WastDirective::Module(mut m) => t.module(&name, m.encode().unwrap(), new, share),
                 WastDirective::Invoke(call) => {
                     let result = t.run(WastExecute::Invoke(call));
                     t.check(name, result, Ok(vec![]));
@@ -162,12 +162,73 @@ fn official_tests(share: u64, only: &[&str]) {
     assert!(t.failed.is_empty(), "{} passed, {} failed:\n{}", t.passed, t.failed.len(), t.failed.join("\n"));
 }
 
+fn circuit() -> Machine {
+    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("hardware/computer.muru");
+    Machine::new(&open(&file).unwrap_or_else(|e| panic!("{e}"))).unwrap()
+}
+
+fn both() -> Machine {
+    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("hardware/computer.muru");
+    Machine::both(&open(&file).unwrap_or_else(|e| panic!("{e}"))).unwrap()
+}
+
+fn quick() -> Machine {
+    Machine::quick(Clock::Instructions)
+}
+
 #[test]
 fn official() {
-    official_tests(0, &[]);
+    official_tests(&circuit, 0, &[]);
 }
 
 #[test]
 fn official_with_interrupts() {
-    official_tests(60, &["br_table", "call_indirect", "fac", "return_call"]);
+    official_tests(&circuit, 60, &["br_table", "call_indirect", "fac", "return_call"]);
+}
+
+#[test]
+fn quick_official() {
+    official_tests(&quick, 0, &[]);
+}
+
+#[test]
+fn quick_official_with_interrupts() {
+    official_tests(&quick, 60, &[]);
+}
+
+/// These have no endless recursion, which takes the circuit millions of ticks.
+const SHORT: &[&str] = &[
+    "address",
+    "block",
+    "br_table",
+    "br_if",
+    "conversions",
+    "endianness",
+    "global",
+    "i32",
+    "i64",
+    "if",
+    "load",
+    "local_tee",
+    "loop",
+    "memory_copy",
+    "memory_fill",
+    "memory_grow",
+    "memory_init",
+    "return",
+    "select",
+    "store",
+    "switch",
+    "traps",
+];
+
+/// The circuit, with the other compared after every step
+#[test]
+fn compared() {
+    official_tests(&both, 0, SHORT);
+}
+
+#[test]
+fn compared_with_interrupts() {
+    official_tests(&both, 60, SHORT);
 }

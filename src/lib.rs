@@ -1,11 +1,13 @@
 //! Hardware written in Murulang. `compile` turns a program into a circuit, `run` simulates it, and `verilog` writes it
 //! for the tools that make chips and program FPGAs.
 
+pub mod both;
 pub mod fast;
 pub mod machine;
 pub mod net;
 pub mod network;
 pub mod program;
+pub mod quick;
 pub mod run;
 mod unroll;
 pub mod value;

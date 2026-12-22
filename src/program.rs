@@ -120,12 +120,9 @@ fn get(ram: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(ram[at..at + 8].try_into().unwrap())
 }
 
-fn put(ram: &mut [u8], at: usize, value: u64) {
-    ram[at..at + 8].copy_from_slice(&value.to_le_bytes());
-}
-
-fn put_all(ram: &mut [u8], at: usize, values: &[u64]) {
-    values.iter().enumerate().for_each(|(i, v)| put(ram, at + i * 8, *v));
+fn put_all(machine: &mut Machine, at: usize, values: &[u64]) {
+    let places = machine.part(at..at + values.len() * 8).as_chunks_mut::<8>().0;
+    places.iter_mut().zip(values).for_each(|(to, v)| *to = v.to_le_bytes());
 }
 
 impl Program {
@@ -134,37 +131,36 @@ impl Program {
         if pages > MOST_PAGES {
             return Err("its memory is too large for this computer".into());
         }
-        let ram = machine.ram();
         for (i, word) in driver().into_iter().enumerate() {
-            ram[i * 4..i * 4 + 4].copy_from_slice(&word.to_le_bytes());
+            machine.part(i * 4..i * 4 + 4).copy_from_slice(&word.to_le_bytes());
         }
-        let memory = &mut ram[MEMORY..MEMORY + pages * PAGE];
+        let memory = machine.part(MEMORY..MEMORY + pages * PAGE);
         memory.fill(0);
         module.fill(memory)?;
-        put_all(ram, GLOBALS, &module.globals);
-        put_all(ram, TABLE, &module.table);
+        put_all(&mut machine, GLOBALS, &module.globals);
+        put_all(&mut machine, TABLE, &module.table);
         Ok(Program { machine, module, pages, dropped: vec![], ticks: 0, exits: 0, share: 0, changed: true })
     }
 
     pub fn memory(&mut self) -> &mut [u8] {
-        &mut self.machine.ram()[MEMORY..MEMORY + self.pages * PAGE]
+        self.machine.part(MEMORY..MEMORY + self.pages * PAGE)
     }
 
     pub fn global(&mut self, index: usize) -> u64 {
-        get(self.machine.ram(), GLOBALS + index * 8)
+        get(self.machine.look(), GLOBALS + index * 8)
     }
 
     /// Calls a function, and gives its results.
     pub fn call(&mut self, function: u32, args: &[u64], host: &mut Host) -> Result<Vec<u64>, String> {
         let pc = self.module.entry(function);
         self.changed = true;
-        put_all(self.machine.ram(), STACK, args);
+        put_all(&mut self.machine, STACK, args);
         let mut places = [pc as u64, 0, args.len() as u64];
         let mut value = None;
         loop {
             let why = self.enter(places, value.take())?;
             self.exits += 1;
-            let ram = self.machine.ram();
+            let ram = self.machine.look();
             places = [0, 1, 2].map(|i| get(ram, LETTER + (NOW + i) * 8));
             let args: Vec<u64> = (0..16).map(|i| get(ram, LETTER + (ARGUMENTS + i) * 8)).collect();
             match (why & 0xff, (why >> 8) as u16) {
@@ -180,7 +176,7 @@ impl Program {
                     self.changed = true;
                 }
                 (cause::HOST, help::INIT) => {
-                    let memory = &mut ram[MEMORY..MEMORY + self.pages * PAGE];
+                    let memory = self.machine.part(MEMORY..MEMORY + self.pages * PAGE);
                     let dropped = self.dropped.contains(&args[3]);
                     if !self.module.init([args[0], args[1], args[2], args[3]], dropped, memory) {
                         return Err(message(cause::MEMORY).into());
@@ -192,7 +188,7 @@ impl Program {
                 }
                 (cause::HOST, n) => {
                     let import = self.module.import(n).ok_or("a call of nothing")?;
-                    let memory = &mut ram[MEMORY..MEMORY + self.pages * PAGE];
+                    let memory = self.machine.part(MEMORY..MEMORY + self.pages * PAGE);
                     value = import.result(host(import.number, &args[..import.params], memory)?);
                 }
                 _ => return Err(message(why).into()),
@@ -212,28 +208,26 @@ impl Program {
 
     fn enter(&mut self, places: [u64; 3], value: Option<u64>) -> Result<u64, String> {
         let (size, entries, share) = ((self.pages * PAGE) as u64, self.module.table.len() as u64, self.share);
-        let ram = self.machine.ram();
+        let machine = &mut self.machine;
         if self.changed {
-            put_all(ram, CODE, self.module.code());
+            put_all(machine, CODE, self.module.code());
         }
-        put(ram, LETTER + HAS_REGISTERS * 8, self.changed as u64);
-        self.changed = false;
         let at = |place: usize| RAM + place as u64;
+        put_all(machine, LETTER + HAS_REGISTERS * 8, &[self.changed as u64]);
+        self.changed = false;
         let registers = [at(CODE), at(MEMORY), size, at(STACK), ITEMS as u64, at(GLOBALS), at(TABLE), entries];
-        put_all(ram, LETTER + REGISTERS * 8, &registers);
-        put_all(ram, LETTER + PLACES * 8, &places);
-        put(ram, LETTER + HAS_VALUE * 8, value.is_some() as u64);
-        put(ram, LETTER + VALUE * 8, value.unwrap_or(0));
-        put(ram, LETTER + SHARE * 8, share);
-        put(ram, LETTER + GO * 8, 1);
+        put_all(machine, LETTER + REGISTERS * 8, &registers);
+        put_all(machine, LETTER + PLACES * 8, &places);
+        put_all(machine, LETTER + HAS_VALUE * 8, &[value.is_some() as u64, value.unwrap_or(0), share]);
+        put_all(machine, LETTER + GO * 8, &[1]);
         let end = self.machine.ticks + 20_000_000_000;
-        while get(self.machine.ram(), LETTER + GO * 8) != 0 {
+        while get(self.machine.look(), LETTER + GO * 8) != 0 {
             if self.machine.ticks > end {
                 return Err("it never ends".into());
             }
             self.machine.run(500);
         }
-        let ram = self.machine.ram();
+        let ram = self.machine.look();
         self.ticks += get(ram, LETTER + UNTIL * 8) - get(ram, LETTER + FROM * 8);
         Ok(get(ram, LETTER + CAUSE * 8))
     }

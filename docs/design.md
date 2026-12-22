@@ -58,6 +58,22 @@ The kernel keeps the prepared code of 4 MB of modules, which is why the second t
 The memory writes 8 bytes at once, after putting the new bytes among the old ones in the same tick. The memory blocks of
 an FPGA can't read and write like that, so the computer needs another memory there.
 
+### The fast version
+
+`src/quick` is the computer a second time, in Rust: whole instructions and steps instead of wires. `circuits boot` and
+`circuits start` use it. With `--circuit hardware/computer.muru` they simulate the circuit.
+
+- Its registers have the same values after each instruction, except for the time. An instruction takes one step of its clock
+  if everything has to happen again in the same way, as in the tests. For `boot` the clock is the real one.
+- All of a program's stack is in memory, so `flush` has nothing to do.
+- What a program uses, such as its memory and its stack, has to be in the memory of the computer. The circuit could also
+  have it in a device.
+
+`src/both.rs` runs the circuit and the fast version together, and compares all registers and the stack of the program after every
+instruction and every tick of a program. `--compare hardware/computer.muru` does that for any program. MuruOS was compared from
+its start over `ls /bin` and `seq 1 300 | grep 77` to `poweroff`: 70 million instructions, 1.4 million steps of
+programs and 10 interrupts (2026-12-22). `tests/riscv.rs` and `tests/program.rs` compare the official tests.
+
 ### Disk and network
 
 `src/virtio.rs` has a disk, a network card and random numbers, as virtio 1.2 describes them with registers in memory. They are

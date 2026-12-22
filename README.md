@@ -26,9 +26,9 @@ gives what to store next and the outputs. No line says how many wires a number n
 cargo run -- run hardware/counter.muru       # simulate it
 cargo run -- verilog hardware/counter.muru   # write it as Verilog
 cargo run --release -- speed hardware/counter.muru   # how many ticks it does in a second
-cargo run --release -- boot hardware/computer.muru program.elf   # start a RISC-V program, such as MuruOS; ctrl-] ends it
-cargo run --release -- boot hardware/computer.muru program.elf --disk home.img --network   # the same with a disk and the network
-cargo run --release -- start hardware/computer.muru program.wasm   # run a WebAssembly program without an operating system
+cargo run --release -- boot program.elf   # start a RISC-V program, such as MuruOS; ctrl-] ends it
+cargo run --release -- boot program.elf --disk home.img --network   # the same with a disk and the network
+cargo run --release -- start program.wasm   # run a WebAssembly program without an operating system
 cargo run -- size hardware/counter.muru      # operations, wires, bits of state
 cargo test                                   # needs Icarus Verilog (iverilog)
 ```
@@ -36,6 +36,10 @@ cargo test                                   # needs Icarus Verilog (iverilog)
 `hardware/computer.muru` is a computer with a 64-bit RISC-V processor. It passes 102 of the 105 official tests in `tests/riscv`.
 The kernel of an operating system runs on that, and enters WebAssembly programs with one instruction: the processor runs their
 steps itself. 19,968 checks of the official WebAssembly tests in `tests/wasm` pass. [MuruOS](https://muruos.henare.dev) starts
-on it in about 5 seconds, and its shell and compiler work, with files on a disk and connections to the internet. [docs/design.md](docs/design.md) says how, and what is missing.
+on it, and its shell and compiler work, with files on a disk and connections to the internet.
+
+`boot` and `start` don't simulate that circuit, but use a second version of it in Rust that does whole instructions. MuruOS is
+at its prompt in 0.3 seconds with it, and in about 5 with `--circuit hardware/computer.muru`. `--compare` runs both, and stops
+if a register differs after an instruction. [docs/design.md](docs/design.md) says how, and what is missing.
 
 The first version, from 2015, was a Ruby gem. It is in the history up to `d458865`.

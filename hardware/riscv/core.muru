@@ -166,7 +166,7 @@ memory(s, code) =
   good = aligned(at, size)
   value = second(code)
   atomic = code >>> 27
-  match kind(code)
+  match if code & 3 == 3 then kind(code) else 31
     2 if what(code) == 1 -> program.ask_flush(s.program)
     0 -> program.Ask(good and what(code) != 7, false, false, at, 0, 0)
     8 -> store(good and what(code) < 4, at, value, size)
