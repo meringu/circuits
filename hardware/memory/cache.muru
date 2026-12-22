@@ -1,0 +1,85 @@
+# A cache of 64 KB: 512 lines of 128 bytes, each with one place where it can be. Every write also goes to the memory at once, so the memory
+# always has everything, and a line can be dropped when another needs its place. A write to a line that isn't here goes only to the memory.
+#
+# The words of the lines are in `lines`, a memory that is read into a register, as the memory blocks of an FPGA need it. That register is
+# `data` of the computer, so whoever uses this has `lines`. `labels` says which line is in each place.
+
+# `phase` is 0 if no line comes. Then for `line`: 1 waits until the memory has all that was written, so that the line has it too, and 2
+# gets the line. 3 is after a reset, and empties all places. `count` is how many words are here, and `asked` whether the bus has the
+# address.
+#
+# `to`, `data` and `mask` are the last write, and `sends_to` and `sends_data` whether the bus still has to take them. `open` is how many
+# writes the memory hasn't confirmed.
+type State = State(phase : i32, line : i32, count : i32, asked : bool, to : i32, data : i64, mask : i32, sends_to : bool, sends_data : bool,
+  open : i32)
+
+# An AXI4 bus with 64 bits. It reads bursts of 16 words, and writes one word at a time. Addresses start from 0. In the names, `ar` is the
+# address to read, `r` what was read, `aw` the address to write, `w` what to write, and `b` the answer to that.
+type In = In(ar_ready : bool, r_valid : bool, r_data : i64, aw_ready : bool, w_ready : bool, b_valid : bool)
+type Out = Out(ar_valid : bool, ar_addr : i32, aw_valid : bool, aw_addr : i32, w_valid : bool, w_data : i64, w_strb : i32)
+
+# What the computer does. `found` is whether the line is here.
+type Use = Use(on : bool, write : bool, found : bool, address : i64, data : i64, mask : i32)
+type Look = Look(now : bool, found : bool, misses : bool)
+type Write = Write(on : bool, to : i32, value : i64, mask : i32)
+type Label = Label(on : bool, to : i32, value : i32)
+type Memory = Memory(lines : Write, labels : Label, axi : Out)
+
+host labels : i32 -> i32 from "memory"
+
+words = 16
+most_open = 15
+
+export begin : State
+begin = State(3, 0, 0, false, 0, 0, 0, false, false, 0)
+
+line_of(address) = i32(address >>> 7) & 0x1fffff
+spot(line) = line & 511
+label(line) = ((line >>> 9) << 1) | 1
+
+# Whether the last write is gone at the end of this tick
+free(s, in) = (not s.sends_to or in.aw_ready) and (not s.sends_data or in.w_ready) and s.open < most_open
+
+# Whether an address can be used in this tick, and whether its line should come
+export look : (State, In, i64, bool) -> Look
+look(s, in, address, write) =
+  line = line_of(address)
+  found = labels(spot(line)) == label(line)
+  other = spot(line) != spot(s.line)
+  if write then Look(free(s, in) and (s.phase == 0 or (s.phase == 2 and other and not found)), found, false)
+  else Look(found and (s.phase == 0 or (s.phase != 3 and other)), found, not found and s.phase == 0)
+
+# Where a word is in `lines`
+export place : i64 -> i32
+place(address) = i32(address >>> 3) & 8191
+
+export step : (State, Use, bool, i64, In) -> (State, Memory)
+step(s, use, misses, wanted, in) =
+  comes = s.phase == 2 and in.r_valid
+  arrived = comes and s.count == words - 1
+  writes = use.on and use.write
+  line = spot(s.line)
+  moved = (match s.phase
+    0 -> if misses then State(phase = 1, line = line_of(wanted), count = 0, asked = false, ..s) else s
+    1 -> if s.open == 0 then State(phase = 2, ..s) else s
+    2 -> State(phase = if arrived then 0 else 2, count = if comes then (s.count + 1) & 15 else s.count, asked = s.asked or in.ar_ready, ..s)
+    _ -> State(phase = if line == 511 then 0 else 3, line = (line + 1) & 511, ..s))
+  next = State(
+    to = if writes then i32(use.address) & 0xffffff8 else s.to,
+    data = if writes then use.data else s.data,
+    mask = if writes then use.mask & 255 else s.mask,
+    sends_to = writes or (s.sends_to and not in.aw_ready),
+    sends_data = writes or (s.sends_data and not in.w_ready),
+    open = (s.open + (if writes then 1 else 0) - (if in.b_valid then 1 else 0)) & 15,
+    ..moved)
+  (next, Memory(
+    lines = if comes then Write(true, (line << 4) | s.count, in.r_data, 255) else Write(writes and use.found, place(use.address), use.data, use.mask),
+    labels = Label(arrived or s.phase == 3, line, if s.phase == 3 then 0 else label(s.line)),
+    axi = Out(
+      ar_valid = s.phase == 2 and not s.asked,
+      ar_addr = s.line << 7,
+      aw_valid = s.sends_to,
+      aw_addr = s.to,
+      w_valid = s.sends_data,
+      w_data = s.data,
+      w_strb = s.mask)))

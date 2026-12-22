@@ -14,7 +14,7 @@
    after a tick in which the output `pause` is 1, so that whoever runs it can act as a device.
 
 A memory is a function of the host: `host regs : i32 -> i64 from "memory"` reads in the same tick. An output `regs` with the
-fields `on`, `to` and `value` writes at the end of the tick. A memory has as many words as its addresses have bits for.
+fields `on`, `to` and `value` writes at the end of the tick. With a field `mask`, only the bytes change that have a 1 there. A memory has as many words as its addresses have bits for.
 
 A circuit can't divide with `/` or use the floating-point numbers of Murulang. `hardware/graphics/float.muru` does arithmetic
 with them on the bits.
@@ -58,8 +58,46 @@ at 13 million ticks in a second for the second and third column:
 The kernel keeps the prepared code of 4 MB of modules, which is why the second time is faster. In the first compilation,
 194 of 219 million ticks went to preparing 627 functions, and 24 million to running them.
 
-The memory writes 8 bytes at once, after putting the new bytes among the old ones in the same tick. The memory blocks of
-an FPGA can't read and write like that, so the computer needs another memory there.
+The 256 MB answer in the next tick, which no memory of that size does outside of the simulator. `hardware/board.muru` is the
+computer for an FPGA.
+
+### The computer for an FPGA
+
+`hardware/board.muru` has the processors, the screen and the clock of `computer.muru`, with another memory: AXI4 buses with 64 bits, as the
+memory of an AMD FPGA has them. No FPGA has been tried.
+
+- `hardware/memory/cache.muru` is a cache of 64 KB in front of it, for both processors, with lines of 128 bytes. What is in it takes as many
+  ticks as in `computer.muru`. Every write also goes to the memory at once.
+- `hardware/memory/stream.muru` reads the lines of the screen from a second bus, and asks for up to 8 bursts of 128 bytes before the first
+  one comes.
+- `bus` has the requests for devices, such as the serial port. A program outside of the FPGA gives the answer as `device`, at any later time.
+  With `door` it reads and writes the memory of the computer through the cache, as a disk or a network card has to. That program isn't
+  written yet.
+- A reset empties `cache.muru`, but not the code that the processor has prepared for programs. After a reset the FPGA has to be configured
+  again.
+
+`tests/board.rs` puts a memory on the buses that answers late and at random, and checks that nothing on a bus changes before it is taken.
+It runs 7 of the official tests, reads and writes 40,000 words with `door`, and compares a picture on the screen, with answers up to 64
+ticks late.
+
+MuruOS, in million ticks (2026-12-22).:
+
+| | to the prompt | `ls /bin` again |
+|---|---|---|
+| `computer.muru` | about 100 | |
+| `board.muru`, answers after 0 ticks | 113 | 2.0 |
+| after 12 to 18 ticks | 124 | 2.2 |
+| the same, with a screen | 139 | 7.7 |
+| after 40 to 50 ticks, with a screen | 165 | 8.3 |
+
+Yosys counts these for the chip of AMD's KV260 board (`synth_xilinx -family xcup`), which has 117,120 lookup tables. The clock speed isn't
+known: that needs AMD's own tools.
+
+| | lookup tables | of these as small memories | multipliers | memory blocks |
+|---|---|---|---|---|
+| `processor.muru` | 44,633 | 20,560 | 19 | 0 |
+| `graphics.muru` | 38,705 | 2,240 | 40 | 0 |
+| `board.muru`, all of it | 95,171 | 28,880 | 59 | 16 |
 
 ### The fast version
 

@@ -228,12 +228,16 @@ pub fn verilog(net: &Net) -> String {
     for (m, memory) in net.memories.iter().enumerate() {
         let (name, words) = (&memory.name, 1u128 << w.w.address[m]);
         writeln!(out, "  reg {}{name} [0:{}];", range(bits(memory.item)), words - 1).unwrap();
+        // Yosys doesn't let the variable of a loop get to 4000. It can't have the largest memories anyway.
+        let rows = if words <= 1 << 16 { words.min(1024) } else { words };
         writeln!(out, "  integer {name}_i;").unwrap();
-        writeln!(
-            out,
-            "  initial for ({name}_i = 0; {name}_i < {words}; {name}_i = {name}_i + 1) {name}[{name}_i] = 0;"
-        )
-        .unwrap();
+        for from in (0..words).step_by(rows as usize) {
+            writeln!(
+                out,
+                "  initial for ({name}_i = 0; {name}_i < {rows}; {name}_i = {name}_i + 1) {name}[{from} + {name}_i] = 0;"
+            )
+            .unwrap();
+        }
     }
     for (name, code) in COUNTS {
         for size in [32, 64] {
@@ -275,6 +279,18 @@ pub fn verilog(net: &Net) -> String {
     for m in &net.memories {
         if let Some(t) = m.write {
             let on = w.test(t.on);
+            if let Some(mask) = t.mask {
+                let (value, mask) = (w.padded(t.value, 64), w.padded(mask, 8));
+                writeln!(out, "  wire [63:0] {}_value = {value};\n  wire [7:0] {0}_mask = {mask};", m.name).unwrap();
+                writeln!(out, "  always @(posedge clk) if (!reset && {on}) begin").unwrap();
+                for n in 0..8 {
+                    let part = format!("[{}:{}]", n * 8 + 7, n * 8);
+                    writeln!(out, "    if ({}_mask[{n}]) {0}[{}]{part} <= {0}_value{part};", m.name, w.name(t.to))
+                        .unwrap();
+                }
+                out.push_str("  end\n");
+                continue;
+            }
             writeln!(
                 out,
                 "  always @(posedge clk) if (!reset && {on}) {}[{}] <= {};",

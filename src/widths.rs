@@ -100,7 +100,7 @@ fn needed(net: &Net, full: &[u32]) -> (Vec<u32>, Vec<u32>) {
         net.outputs.iter().for_each(|o| look(&mut need, o.from, 64));
         net.state.iter().zip(&state).for_each(|(r, n)| look(&mut need, r.next, *n));
         net.memories.iter().filter_map(|m| m.write).for_each(|w| {
-            [w.on, w.to, w.value].into_iter().for_each(|id| look(&mut need, id, 64));
+            w.uses().for_each(|id| look(&mut need, id, 64));
         });
         for i in (0..net.ops.len()).rev() {
             let n = need[i];

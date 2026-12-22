@@ -1,0 +1,27 @@
+# Reads the words of a line of the screen from an AXI4 bus of its own, in bursts of 16. It asks for up to 8 bursts before the first one
+# comes, so that a slow answer doesn't matter much.
+
+import "../graphics/core.muru" as graphics
+
+# `next` is the address of the next word that comes, and `asked` that of the next burst to ask for. `left` is how many words still
+# come, and `offers` whether the bus still has to take the last address.
+type State = State(next : i32, asked : i32, left : i32, offers : bool)
+type In = In(ar_ready : bool, r_valid : bool, r_data : i64)
+type Out = Out(ar_valid : bool, ar_addr : i32)
+
+export begin : State
+begin = State(0, 0, 0, false)
+
+# `wanted` is the address of the word that the screen needs, if `on`, and `end` where the line ends. Words that nobody wants are dropped:
+# those before the first one, and what still comes when the screen goes on somewhere else.
+export step : (State, bool, i32, i32, In) -> (State, graphics.Answer, Out)
+step(s, on, wanted, end, in) =
+  fits = s.next <= wanted and wanted <= s.asked
+  came = State(next = if in.r_valid then s.next + 8 else s.next, left = if in.r_valid then (s.left - 1) & 255 else s.left, ..s)
+  next = (
+    if s.offers then State(offers = not in.ar_ready, asked = if in.ar_ready then s.asked + 128 else s.asked, ..came)
+    else if not on then came
+    else if fits and s.asked < end and s.left <= 112 then State(offers = true, left = (came.left + 16) & 255, ..came)
+    else if not fits and s.left == 0 then State(wanted & -128, wanted & -128, 0, false)
+    else came)
+  (next, graphics.Answer(on and in.r_valid and s.next == wanted, in.r_data), Out(s.offers, s.asked & 0xfffffff))

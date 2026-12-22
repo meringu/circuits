@@ -144,7 +144,8 @@ fn results(step: &Export, state: &[Port]) -> Result<Vec<(String, u32)>, String> 
     Ok(names)
 }
 
-/// A memory `regs` is written by the outputs `regs.on`, `regs.to` and `regs.value`, which can be a part of another record.
+/// A memory `regs` is written by the outputs `regs.on`, `regs.to` and `regs.value`, which can be a part of another record. With
+/// `regs.mask` too, only the bytes change that have a 1 there.
 fn writes(net: &mut Net) -> Result<(), String> {
     for m in 0..net.memories.len() {
         let name = net.memories[m].name.clone();
@@ -154,15 +155,18 @@ fn writes(net: &mut Net) -> Result<(), String> {
         };
         let find = |part: &str| net.outputs.iter().find(|o| is(o, part)).map(|o| o.from);
         let write = match (find("on"), find("to"), find("value")) {
-            (Some(on), Some(to), Some(value)) => Write { on, to, value },
+            (Some(on), Some(to), Some(value)) => Write { on, to, value, mask: find("mask") },
             (None, None, None) => continue,
             _ => return Err(format!("writing to `{name}` needs an output `{name}` with `on`, `to` and `value`")),
         };
         if net.types[write.value as usize] != net.memories[m].item {
             return Err(format!("`{name}.value` has to have the type that `{name}` gives"));
         }
+        if write.mask.is_some() && net.memories[m].item != ValTy::I64 {
+            return Err(format!("`{name}.mask` is only for a memory of `i64`"));
+        }
         net.memories[m].write = Some(write);
-        net.outputs.retain(|o| !["on", "to", "value"].iter().any(|p| is(o, p)));
+        net.outputs.retain(|o| !["on", "to", "value", "mask"].iter().any(|p| is(o, p)));
     }
     Ok(())
 }

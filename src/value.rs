@@ -66,3 +66,12 @@ pub fn work(code: u16, x: u64, y: u64) -> u64 {
     };
     out & mask(bits(info.result))
 }
+
+/// A 1 in each byte, and in each byte the bit with its number
+pub const EACH: u64 = 0x0101_0101_0101_0101;
+pub const ONE_EACH: u64 = 0x8040_2010_0804_0201;
+
+/// Eight bits for each bit
+pub fn spread(mask: u8) -> u64 {
+    (((((mask as u64 * EACH) & ONE_EACH) + EACH * 0x7f) >> 7) & EACH) * 255
+}

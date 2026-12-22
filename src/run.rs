@@ -33,7 +33,9 @@ impl<'a> Run<'a> {
         }
         for (cells, m) in self.memories.iter_mut().zip(&self.net.memories) {
             if let Some(w) = m.write.filter(|w| v[w.on as usize] != 0) {
-                cells.insert(v[w.to as usize], v[w.value as usize]);
+                let bits = w.mask.map_or(u64::MAX, |m| value::spread(v[m as usize] as u8));
+                let cell = cells.entry(v[w.to as usize]).or_insert(0);
+                *cell = *cell & !bits | v[w.value as usize] & bits;
             }
         }
         self.state.iter_mut().zip(&self.net.state).for_each(|(s, r)| *s = v[r.next as usize]);

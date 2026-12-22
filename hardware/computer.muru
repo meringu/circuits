@@ -3,6 +3,8 @@
 #
 # The memory does one thing in each tick. The screen goes first, as it can't wait. The two processors take turns if both want
 # something. What was read is there in the tick after that, in which the memory can already do something else.
+#
+# `board.muru` is the same computer with another memory. It uses `wants`, `choose` and `advance`.
 
 import "riscv/core.muru"
 import "riscv/program.muru"
@@ -14,49 +16,79 @@ import "graphics/screen.muru"
 type State = State(core : core.State, ready : bool, user : i32, from : i64, data : i64, time : i64, alarm : i64, software : bool,
   turn : bool, told : i64, graphics : graphics.State, screen : screen.State)
 type In = In(device : core.Answer, external : bool, plugged : bool)
-type Write = Write(on : bool, to : i32, value : i64)
+type Write = Write(on : bool, to : i32, value : i64, mask : i32)
+type Drew = Drew(on : bool, to : i32)
 type Out = Out(regs : program.Write, stack : program.Write, cache : program.Write, tags : program.Write, ram : Write, bus : program.Ask,
-  pause : bool, asleep : bool, graphics : graphics.Out, screen : screen.Out, drew : Write)
+  pause : bool, asleep : bool, graphics : graphics.Out, screen : screen.Out, drew : Drew)
+
+# What `advance` gives besides the state
+type Rest = Rest(core : core.Out, bus : program.Ask, graphics : graphics.Out, screen : screen.Out)
 
 host ram : i32 -> i64 from "memory"
 
 export start : State
 start = State(core.begin(0x80000000), false, 0, 0, 0, 0, -1, false, false, 0, graphics.begin, screen.begin)
 
+export in_memory : i64 -> bool
 in_memory(address) = address >>> 28 == 8
 
-# What one of the three wants. `asks` is false if it gets its answer in this tick, or if its address isn't one of the memory.
-type Want = Want(asks : bool, found : bool, write : bool, address : i64, data : i64, mask : i32)
+# What one of the users wants. `asks` is false if it gets its answer in this tick, or if its address isn't one of the memory.
+type Want = Want(on : bool, asks : bool, found : bool, write : bool, address : i64, data : i64, mask : i32)
+type Wants = Wants(core : Want, graphics : Want, screen : Want)
 
+export want : (State, i32, bool, bool, i64, i64, i32) -> Want
 want(s, user, on, write, address, data, mask) =
   found = s.ready and s.user == user and s.from == address and not write
-  Want(on and in_memory(address) and not found, found, write, address, data, mask)
+  Want(on, on and in_memory(address) and not found, found, write, address, data, mask)
 
-export step : (State, In) -> (State, Out)
-step(s, in) =
+export wants : State -> Wants
+wants(s) =
   r = core.ask(s.core)
   g = graphics.ask(s.graphics)
   p = screen.ask(s.screen)
+  Wants(
+    want(s, 0, r.on, r.write, r.address, r.data, r.mask),
+    want(s, 1, g.on, g.write, g.address, g.data, g.mask),
+    want(s, 2, p.on, false, p.address, 0, 0))
+
+# Who can use the memory in this tick
+export choose : (State, Wants) -> (i32, Want)
+choose(s, w) =
+  if w.screen.asks then (2, w.screen)
+  else if w.graphics.asks and (s.turn or not w.core.asks) then (1, w.graphics)
+  else (0, w.core)
+
+export step : (State, In) -> (State, Out)
+step(s, in) =
+  all = wants(s)
+  (user, w) = choose(s, all)
+  place = i32(w.address >>> 3) & 0x1ffffff
+  stores = w.asks and w.write
+  shown = answers(all.screen, user == 2, s.data)
+  (next, r) = advance(s, in, all, user, w, shown, ram(place))
+  (next, Out(
+    regs = r.core.regs, stack = r.core.stack, cache = r.core.cache, tags = r.core.tags,
+    ram = Write(stores, place, w.data, w.mask),
+    bus = r.bus,
+    pause = r.bus.on and not in.device.ready,
+    asleep = r.core.asleep,
+    graphics = r.graphics,
+    screen = r.screen,
+    drew = Drew(stores and user == 1, place)))
+
+# A tick of all but the memory. `w` is what `user` wants, and gets if it still asks, and `now` what is
+# at its address. `pixels` is the answer to the screen.
+export advance : (State, In, Wants, i32, Want, graphics.Answer, i64) -> (State, Rest)
+advance(s, in, all, user, w, pixels, now) =
+  r = core.ask(s.core)
   memory = in_memory(r.address)
   clock = r.address >>> 16 == 0x200 and not r.code
   module = r.address >>> 16 == 0x1100 and not r.code
   outside = r.on and not r.code and not memory and not clock and not module
 
-  mine = want(s, 0, r.on, r.write, r.address, r.data, r.mask)
-  drawing = want(s, 1, g.on, g.write, g.address, g.data, g.mask)
-  showing = want(s, 2, p.on, false, p.address, 0, 0)
-  user = if showing.asks then 2 else if drawing.asks and (s.turn or not mine.asks) then 1 else 0
-  w = (match user
-    0 -> mine
-    1 -> drawing
-    _ -> showing)
-  place = i32(w.address >>> 3) & 0x1ffffff
-  now = ram(place)
-  begun = w.asks and not w.write
-
   at = i32(r.address) & 0xfff8
   told = if at & 0x1000 != 0 then graphics.tell(s.graphics, at & 0x18) else screen.tell(s.screen, in.plugged, at & 0x18)
-  read = (if memory then core.Answer(mine.found or (r.write and user == 0), s.data)
+  read = (if memory then core.Answer(all.core.found or (r.write and user == 0 and w.asks), s.data)
     else if clock then core.Answer(true, tell(s, at))
     else if module then core.Answer(true, told)
     else if r.code then core.Answer(true, 0)
@@ -64,18 +96,18 @@ step(s, in) =
   answer = core.Answer(r.on and read.ready, read.data)
   timer = not core_below(s.time, s.alarm)
   (c, out) = core.step(s.core, core.In(answer, timer, s.software, in.external, s.time))
-  (next_graphics, drawn) = graphics.step(s.graphics, answers(drawing, g.on, user == 1, s.data))
-  (next_screen, shown) = screen.step(s.screen, answers(showing, p.on, user == 2, s.data))
+  (next_graphics, drawn) = graphics.step(s.graphics, answers(all.graphics, user == 1 and w.asks, s.data))
+  (next_screen, shown) = screen.step(s.screen, pixels)
 
   changed = r.on and clock and r.write
   sets = r.on and module and r.write
   value = merge(told, r.data, r.mask)
   next = State(
     core = c,
-    ready = begun,
+    ready = w.asks and not w.write,
     user = user,
     from = w.address,
-    data = if begun then now else s.data,
+    data = if w.asks and not w.write then now else s.data,
     time = if changed and at == 0xbff8 then merge(s.time, r.data, r.mask) else s.time + 1,
     alarm = if changed and at == 0x4000 then merge(s.alarm, r.data, r.mask) else s.alarm,
     software = if changed and at == 0 and r.mask & 1 != 0 then r.data & 1 != 0 else s.software,
@@ -83,21 +115,13 @@ step(s, in) =
     told = if r.on and module then told else s.told,
     graphics = if sets and at & 0x1000 != 0 then graphics.set(next_graphics, at & 0x18, value) else next_graphics,
     screen = if sets and at & 0x1000 == 0 then screen.set(next_screen, at & 0x18, value) else next_screen)
-  stores = Write(w.asks and w.write, place, merge(now, w.data, w.mask))
-  (next, Out(
-    regs = out.regs, stack = out.stack, cache = out.cache, tags = out.tags,
-    ram = stores,
-    bus = program.Ask(on = outside, ..r),
-    pause = outside and not in.device.ready,
-    asleep = out.asleep,
-    graphics = drawn,
-    screen = shown,
-    drew = Write(stores.on and user == 1, place, 0)))
+  (next, Rest(out, program.Ask(on = outside, ..r), drawn, shown))
 
 # Without memory at its address, a request gets 0 at once, and a write does nothing.
-answers(w, on, served, data) =
+export answers : (Want, bool, i64) -> graphics.Answer
+answers(w, served, data) =
   memory = in_memory(w.address)
-  graphics.Answer(on and (not memory or w.found or (w.write and served)), if memory then data else 0)
+  graphics.Answer(w.on and (not memory or w.found or (w.write and served)), if memory then data else 0)
 
 core_below(a, b) = (a ^ (1 << 63)) < (b ^ (1 << 63))
 

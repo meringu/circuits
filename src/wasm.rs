@@ -3,6 +3,7 @@
 //! inputs, and gives how many it did: it stops early after a tick in which the output `pause` isn't 0.
 
 use crate::net::{Id, Net, Op, uses};
+use crate::value;
 use crate::widths::widths;
 use murulang::wasm::ValTy;
 use std::collections::{HashMap, HashSet};
@@ -277,6 +278,33 @@ impl Writer<'_> {
         self.code.instruction(&I::I32Shl);
     }
 
+    /// Eight bits for each of the lowest 8 bits of a value, as `value::spread`
+    fn bits(&mut self, mask: Id) {
+        self.get(mask);
+        if self.net.types[mask as usize] == ValTy::I32 {
+            self.code.instruction(&I::I64ExtendI32U);
+        }
+        let steps = [
+            I::I64Const(255),
+            I::I64And,
+            I::I64Const(value::EACH as i64),
+            I::I64Mul,
+            I::I64Const(value::ONE_EACH as i64),
+            I::I64And,
+            I::I64Const(value::EACH as i64 * 0x7f),
+            I::I64Add,
+            I::I64Const(7),
+            I::I64ShrU,
+            I::I64Const(value::EACH as i64),
+            I::I64And,
+            I::I64Const(255),
+            I::I64Mul,
+        ];
+        steps.iter().for_each(|i| {
+            self.code.instruction(i);
+        });
+    }
+
     /// Whether an operation needs code: constants are written where they are used, and the rest is in locals already.
     fn has_code(&self, id: Id) -> bool {
         !matches!(self.net.ops[id as usize], Op::Const(_) | Op::Input(_) | Op::State(_))
@@ -399,6 +427,8 @@ pub fn wasm(net: &Net) -> (Vec<u8>, Places) {
     });
     let locals: Vec<u32> = locals.collect();
     let last = local(ValTy::I32);
+    // For writes to some bytes of a word
+    let (cell, kept) = (local(ValTy::I32), local(ValTy::I64));
     let code = Function::new_with_locals_types(types);
     let mut w = Writer { net, plan: plan(net), places: &places, locals, done: vec![false; net.ops.len()], code };
 
@@ -445,7 +475,22 @@ pub fn wasm(net: &Net) -> (Vec<u8>, Places) {
             w.code.instruction(&I::If(BlockType::Empty));
             w.get(t.to);
             w.address(net.types[t.to as usize]);
-            w.get(t.value);
+            if let Some(mask) = t.mask {
+                w.code.instruction(&I::LocalTee(cell));
+                w.code.instruction(&I::LocalGet(cell));
+                w.load(memory.item, places.memories[m].0);
+                w.bits(mask);
+                w.code.instruction(&I::LocalTee(kept));
+                w.code.instruction(&I::I64Const(-1));
+                w.code.instruction(&I::I64Xor);
+                w.code.instruction(&I::I64And);
+                w.get(t.value);
+                w.code.instruction(&I::LocalGet(kept));
+                w.code.instruction(&I::I64And);
+                w.code.instruction(&I::I64Or);
+            } else {
+                w.get(t.value);
+            }
             w.store(memory.item, places.memories[m].0);
             w.code.instruction(&I::End);
         }

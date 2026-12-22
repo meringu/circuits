@@ -39,6 +39,10 @@ set(s, _, _) = s
 export ask : State -> core.Ask
 ask(s) = core.Ask(s.have < words, false, s.line + i64(s.have * 8), 0, 0)
 
+# The address where the line ends that is read
+export end : State -> i64
+end(s) = s.line + 2560
+
 after(y) = if y == 524 then 0 else (y + 1) & 1023
 
 # Two lines have a place: the one that goes out, and the one that is read.

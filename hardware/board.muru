@@ -1,0 +1,71 @@
+# The computer of `computer.muru` for an FPGA. Its 256 MB of memory are on an AXI4 bus, where an answer takes many ticks, and a cache is
+# in front of it. What is read from the cache takes as many ticks as in `computer.muru`. The screen has a bus of its own to the same
+# memory.
+#
+# Whoever answers for the devices is a program outside of the FPGA. It gets a request as `bus`, and gives the answer as `device` at some
+# time later. It reads and writes the memory of the computer with `door`, which goes through the cache too.
+
+import "computer.muru" as computer
+import "memory/cache.muru"
+import "memory/stream.muru"
+import "riscv/core.muru"
+import "riscv/program.muru"
+import "graphics/core.muru" as graphics
+import "graphics/screen.muru"
+
+type State = State(computer : computer.State, cache : cache.State, stream : stream.State)
+type In = In(device : core.Answer, external : bool, plugged : bool, door : program.Ask, axi : cache.In, pixels : stream.In)
+type Out = Out(regs : program.Write, stack : program.Write, cache : program.Write, tags : program.Write, lines : cache.Write,
+  labels : cache.Label, bus : program.Ask, asleep : bool, graphics : graphics.Out, screen : screen.Out, door : graphics.Answer,
+  axi : cache.Out, pixels : stream.Out)
+
+host lines : i32 -> i64 from "memory"
+
+export start : State
+start = State(computer.start, cache.begin, stream.begin)
+
+export step : (State, In) -> (State, Out)
+step(s, in) =
+  c = s.computer
+  first = computer.wants(c)
+  d = in.door
+  (core, core_found, core_misses) = here(s, in, first.core)
+  (graphics, graphics_found, graphics_misses) = here(s, in, first.graphics)
+  (door, door_found, door_misses) = here(s, in, computer.want(c, 3, d.on, d.write, d.address, d.data, d.mask))
+  p = first.screen
+  shows = p.on and computer.in_memory(p.address)
+  (streamed, shown, pixels) = stream.step(s.stream, shows, short(p.address), short(p.address & -8) + end(c, p), in.pixels)
+
+  all = computer.Wants(core, graphics, computer.Want(asks = false, ..p))
+  (chosen, one) = computer.choose(c, all)
+  (user, w) = if door.asks then (3, door) else (chosen, one)
+  found = if user == 3 then door_found else if user == 1 then graphics_found else core_found
+
+  # What the cache gets next, in the same order
+  missing = (if door_misses then door else if graphics_misses and (c.turn or not core_misses) then graphics else core)
+  misses = door_misses or graphics_misses or core_misses
+  (kept, memory) = cache.step(s.cache, cache.Use(w.asks, w.write, found, w.address, w.data, w.mask), misses, missing.address, in.axi)
+  answer = if shows then shown else graphics.Answer(p.on, 0)
+  (next, r) = computer.advance(
+    c, computer.In(in.device, in.external, in.plugged), all, user, w, answer, lines(cache.place(w.address)))
+  (State(next, kept, streamed), Out(
+    regs = r.core.regs, stack = r.core.stack, cache = r.core.cache, tags = r.core.tags,
+    lines = memory.lines, labels = memory.labels,
+    bus = r.bus,
+    asleep = r.core.asleep,
+    graphics = r.graphics,
+    screen = r.screen,
+    door = computer.answers(door, user == 3 and w.asks, c.data),
+    axi = memory.axi,
+    pixels = pixels))
+
+short(address) = i32(address) & 0xfffffff
+
+# How far it is to the end of the line of the screen
+end(c, p) = i32(screen.end(c.screen) - p.address) & 0xfff
+
+# Whoever wants something that isn't in the cache, or that the cache can't do now, has to wait. Also gives whether its line is in the cache,
+# and whether the cache should get it.
+here(s, in, w) =
+  l = cache.look(s.cache, in.axi, w.address, w.write)
+  (computer.Want(asks = w.asks and l.now, ..w), l.found, w.asks and l.misses)

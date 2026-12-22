@@ -47,6 +47,14 @@ pub struct Write {
     pub on: Id,
     pub to: Id,
     pub value: Id,
+    /// A bit for each of the 8 bytes that change, or all of them
+    pub mask: Option<Id>,
+}
+
+impl Write {
+    pub fn uses(self) -> impl Iterator<Item = Id> {
+        [self.on, self.to, self.value].into_iter().chain(self.mask)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -153,7 +161,7 @@ impl Net {
 
     /// Everything that a later tick or the outside can see.
     pub fn ends(&self) -> Vec<Id> {
-        let writes = self.memories.iter().filter_map(|m| m.write).flat_map(|w| [w.on, w.to, w.value]);
+        let writes = self.memories.iter().filter_map(|m| m.write).flat_map(Write::uses);
         self.state.iter().map(|r| r.next).chain(self.outputs.iter().map(|o| o.from)).chain(writes).collect()
     }
 
@@ -161,7 +169,7 @@ impl Net {
         self.state.iter_mut().for_each(|r| r.next = f(r.next));
         self.outputs.iter_mut().for_each(|o| o.from = f(o.from));
         for w in self.memories.iter_mut().filter_map(|m| m.write.as_mut()) {
-            *w = Write { on: f(w.on), to: f(w.to), value: f(w.value) };
+            *w = Write { on: f(w.on), to: f(w.to), value: f(w.value), mask: w.mask.map(f) };
         }
     }
 
