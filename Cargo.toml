@@ -7,6 +7,10 @@ description = "Hardware written in Murulang: simulate it, or turn it into Verilo
 
 [dependencies]
 murulang = { git = "https://github.com/meringu/murulang", rev = "7c099ce33793cda4d899d31f7a5964b232569464" }
+wasm-encoder = "0.264"
+wasmtime = { version = "51", default-features = false, features = ["cranelift", "runtime", "std"] }
 
 [profile.dev]
 opt-level = 1
+[profile.dev.package."*"]
+opt-level = 2

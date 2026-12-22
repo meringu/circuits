@@ -25,6 +25,7 @@ gives what to store next and the outputs. No line says how many wires a number n
 ```sh
 cargo run -- run hardware/counter.muru       # simulate it
 cargo run -- verilog hardware/counter.muru   # write it as Verilog
+cargo run --release -- speed hardware/counter.muru   # how many ticks it does in a second
 cargo run -- size hardware/counter.muru      # operations, wires, bits of state
 cargo test                                   # needs Icarus Verilog (iverilog)
 ```
