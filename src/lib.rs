@@ -10,6 +10,7 @@ pub mod network;
 pub mod program;
 pub mod quick;
 pub mod run;
+pub mod show;
 mod unroll;
 pub mod value;
 pub mod verilog;

@@ -79,6 +79,17 @@ pub fn uses(op: Op) -> impl Iterator<Item = Id> {
     all.into_iter().flatten()
 }
 
+/// The same operation with other numbers for those that it uses
+fn moved(op: Op, new: &dyn Fn(Id) -> Id) -> Op {
+    match op {
+        Op::Read(m, a) => Op::Read(m, new(a)),
+        Op::One(c, a) => Op::One(c, new(a)),
+        Op::Two(c, a, b) => Op::Two(c, new(a), new(b)),
+        Op::Choose(a, b, c) => Op::Choose(new(a), new(b), new(c)),
+        op => op,
+    }
+}
+
 impl Net {
     pub fn constant(&self, id: Id) -> Option<u64> {
         match self.ops[id as usize] {
@@ -154,6 +165,17 @@ impl Net {
         }
     }
 
+    /// The same with two more operations at the start, which are the constants 0 and 1
+    pub fn with_bits(&self) -> Net {
+        let mut net = self.clone();
+        let new = |id: Id| id + 2;
+        net.ops = [Op::Const(0), Op::Const(1)].into_iter().chain(self.ops.iter().map(|op| moved(*op, &new))).collect();
+        net.types = [ValTy::I32; 2].into_iter().chain(self.types.iter().copied()).collect();
+        net.renumber(&new);
+        net.seen.clear();
+        net
+    }
+
     /// Leaves out the operations that nothing uses.
     pub fn sweep(&mut self) {
         let mut used = vec![false; self.ops.len()];
@@ -168,14 +190,7 @@ impl Net {
         self.seen.clear();
         for (i, (op, ty)) in ops.into_iter().zip(types).enumerate().filter(|(i, _)| used[*i]) {
             let n = |id: Id| new[id as usize];
-            let op = match op {
-                Op::Read(m, a) => Op::Read(m, n(a)),
-                Op::One(c, a) => Op::One(c, n(a)),
-                Op::Two(c, a, b) => Op::Two(c, n(a), n(b)),
-                Op::Choose(a, b, c) => Op::Choose(n(a), n(b), n(c)),
-                op => op,
-            };
-            new[i] = self.push(op, ty);
+            new[i] = self.push(moved(op, &n), ty);
         }
         self.renumber(&|id| new[id as usize]);
     }

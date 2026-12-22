@@ -2,7 +2,8 @@
 //! their registers and the stack of the program have to be the same. The circuit goes first, and tells the other the time, and
 //! when an interrupt comes. A difference ends everything with a message.
 
-use crate::machine::{Circuit, RAM, RAM_SIZE, Request};
+use crate::machine::{Circuit, GRAPHICS_END, RAM, RAM_SIZE, Request};
+use crate::quick::graphics::SCREEN;
 use crate::quick::{Clock, Quick, State, Stop};
 use std::ops::Range;
 
@@ -34,6 +35,10 @@ struct Places {
     loading: usize,
     time: usize,
     ticks: usize,
+    /// What the graphics processor or the screen answered last
+    told: Option<usize>,
+    /// Whether the graphics processor writes, and where
+    drew: [Option<usize>; 2],
 }
 
 /// An item of the stack that wasn't compared yet
@@ -58,6 +63,8 @@ impl Places {
             loading: find("ready")?,
             time: find("time")?,
             ticks: find("core.ticks")?,
+            told: c.register("told"),
+            drew: ["drew.on", "drew.to"].map(|n| c.place(n)),
         })
     }
 
@@ -124,6 +131,7 @@ impl Both {
             let clock = [self.places.time, self.places.ticks].map(|at| self.circuit.get(at));
             self.circuit.run(1);
             self.follow(clock);
+            self.drew();
             if let Some(want) = self.circuit.request() {
                 self.ask(want, clock);
                 return done;
@@ -146,6 +154,16 @@ impl Both {
         let clock = [self.places.time, self.places.ticks].map(|at| self.circuit.get(at));
         self.circuit.answer(value);
         self.follow(clock);
+        self.drew();
+    }
+
+    /// The other has no graphics processor here, and gets what that of the circuit writes.
+    fn drew(&mut self) {
+        let [on, to] = self.places.drew;
+        if self.circuit.output(on) != 0 {
+            let at = self.circuit.output(to) as usize * 8;
+            self.part(at..at + 8);
+        }
     }
 
     /// Lets the other do what the circuit has done in a tick.
@@ -153,6 +171,7 @@ impl Both {
         let after = self.places.state(&mut self.circuit);
         let before = &self.before;
         let (done, q) = (after.done != before.done, &mut self.quick);
+        let told = self.places.told.map(|at| self.circuit.get(at));
         q.set_time(time);
         q.set_ticks(ticks);
         let inside = q.enters();
@@ -190,7 +209,12 @@ impl Both {
             }
         } else if done || (after.pc, after.cause, after.back) != (before.pc, before.cause, before.back) {
             let (shown, flushes) = (q.shows(), q.flushes());
-            let result = q.one();
+            let mut result = q.one();
+            // The other has neither graphics processor nor screen here. It gets the answer that the circuit got.
+            if let (Err(Stop::Device(Request { address: SCREEN..GRAPHICS_END, .. })), Some(told)) = (&result, told) {
+                q.answer(told);
+                result = q.one();
+            }
             assert!(!matches!(result, Err(Stop::Device(_) | Stop::Asleep)), "{result:x?} at {:#x}", before.pc);
             // The kernel can look at more values than the call has. The others are old ones, which can be different.
             if let Some((to, n)) = shown

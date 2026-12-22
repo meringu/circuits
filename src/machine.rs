@@ -4,6 +4,7 @@
 use crate::both::Both;
 use crate::fast::Fast;
 use crate::net::Net;
+use crate::quick::graphics::{GRAPHICS, HEIGHT, SCREEN, WIDTH};
 use crate::quick::{Clock, HOT, Quick, Stop};
 use crate::virtio::{self, Device};
 use std::collections::VecDeque;
@@ -15,6 +16,9 @@ pub const RAM_SIZE: u64 = 256 << 20;
 /// Where the virtio devices are, one after another. A program looks for 8.
 const VIRTIO: u64 = 0x1000_1000;
 const PLACES: usize = 8;
+
+/// Where the addresses of the graphics processor and the screen end
+pub const GRAPHICS_END: u64 = GRAPHICS + 0x1000;
 
 /// What the processor wants from a device. `mask` has a bit for each byte of the 8 from `address & !7` on.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -31,12 +35,15 @@ pub struct Circuit {
     ram: usize,
     registers: Vec<String>,
     memories: Vec<String>,
+    outputs: Vec<String>,
     /// The places of the inputs and outputs that are used here
     ready: usize,
     answer: usize,
     pause: usize,
     asleep: usize,
     bus: [usize; 4],
+    /// Whether there is a screen, if this computer can have one
+    plugged: Option<usize>,
 }
 
 impl Circuit {
@@ -52,10 +59,12 @@ impl Circuit {
             fast,
             registers: net.state.iter().map(|r| r.name.clone()).collect(),
             memories: net.memories.iter().map(|m| m.name.clone()).collect(),
+            outputs: net.outputs.iter().map(|o| o.name.clone()).collect(),
             ready: input("device.ready")?,
             answer: input("device.data")?,
             pause: output("pause")?,
             asleep: output("asleep")?,
+            plugged: input("plugged").ok(),
             bus: [output("bus.write")?, output("bus.address")?, output("bus.data")?, output("bus.mask")?],
         })
     }
@@ -68,6 +77,11 @@ impl Circuit {
     /// Where a register of the circuit is, by its name
     pub fn register(&self, name: &str) -> Option<usize> {
         self.registers.iter().position(|r| r == name).map(|i| self.fast.places.state + i * 8)
+    }
+
+    /// The place of an output, by its name
+    pub fn place(&self, name: &str) -> Option<usize> {
+        self.outputs.iter().position(|o| o == name)
     }
 
     /// Where the first item of a memory is
@@ -86,6 +100,11 @@ impl Circuit {
         }
         let [write, address, data, mask] = self.bus.map(|o| self.fast.output(o));
         Some(Request { write: write & 1 != 0, address, data, mask: mask as u8 })
+    }
+
+    /// What an output was in the last tick, or 0 if this computer doesn't have it
+    pub fn output(&mut self, place: Option<usize>) -> u64 {
+        place.map_or(0, |o| self.fast.output(o))
     }
 
     /// Whether the processor waited for an interrupt in the last tick
@@ -198,6 +217,51 @@ impl Machine {
         Ok(())
     }
 
+    /// Connects a screen. A program can see whether there is one.
+    pub fn plug_screen(&mut self) -> Result<(), String> {
+        let circuit = match &mut self.processor {
+            Processor::Quick(q) => {
+                q.screen.plugged = true;
+                return Ok(());
+            }
+            Processor::Circuit(c) => c,
+            Processor::Both(b) => &mut b.circuit,
+        };
+        let input = circuit.plugged.ok_or("this computer has no input `plugged` for a screen")?;
+        circuit.fast.input(input, 1);
+        Ok(())
+    }
+
+    /// Lets the graphics processor do a job without a program, and waits for it. Only the fast version can do that.
+    pub fn draw(&mut self, job: u32) -> Result<(), String> {
+        let Processor::Quick(q) = &mut self.processor else { return Err("this needs the fast version".into()) };
+        let ask = |q: &mut Quick, write, place, data| {
+            q.module(Request { write, address: GRAPHICS + place, data, mask: 0xff })
+        };
+        for (place, value) in [(0, RAM), (8, RAM_SIZE), (16, job as u64)] {
+            ask(q, true, place, value);
+        }
+        while ask(q, false, 16, 0) != 0 {
+            q.draw();
+        }
+        match ask(q, false, 24, 0) {
+            0 => Ok(()),
+            1 => Err("the job or its list isn't in the memory that it can use".into()),
+            _ => Err("the list isn't right".into()),
+        }
+    }
+
+    /// What the screen shows: 640 by 480 pixels with 4 bytes each, blue first. Nothing if it is off.
+    pub fn picture(&mut self) -> Option<&[u8]> {
+        let from = match &mut self.processor {
+            Processor::Quick(q) => q.screen.from,
+            Processor::Circuit(c) => c.register("screen.from").map_or(0, |at| c.get(at)),
+            Processor::Both(b) => b.circuit.register("screen.from").map_or(0, |at| b.circuit.get(at)),
+        };
+        let from = from.checked_sub(RAM)? as usize;
+        self.look().get(from..from + WIDTH * HEIGHT * 4)
+    }
+
     /// Whether the processor waited for an interrupt at the end
     pub fn asleep(&self) -> bool {
         self.asleep
@@ -262,6 +326,9 @@ impl Machine {
         let end = self.ticks + ticks;
         while self.ticks < end && self.off.is_none() {
             let left = end - self.ticks;
+            if let Processor::Quick(q) = &mut self.processor {
+                q.draw();
+            }
             let request = match &mut self.processor {
                 Processor::Circuit(c) => {
                     self.ticks += c.run(left);
@@ -313,6 +380,9 @@ impl Machine {
 
     /// The answer to a read has the byte of `address & !7` lowest.
     fn device(&mut self, r: Request) -> u64 {
+        if let (SCREEN..GRAPHICS_END, Processor::Quick(q)) = (r.address, &mut self.processor) {
+            return q.module(r);
+        }
         match r.address & !7 {
             0x1000_0000 => self.serial(r),
             // The date: nanoseconds since 1970, in two halves

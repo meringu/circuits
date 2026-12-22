@@ -50,6 +50,51 @@ pub const FROM_INT: u8 = 46;
 pub const F_DIV: u8 = 47;
 pub const SQRT: u8 = 48;
 
+/// The operations from 8 on, with a name to show
+pub const NAMES: &[(u8, &str)] = &[
+    (ADD, "add"),
+    (SUB, "sub"),
+    (MUL, "mul"),
+    (AND, "and"),
+    (OR, "or"),
+    (XOR, "xor"),
+    (SHL, "shl"),
+    (SHR_S, "shr_s"),
+    (SHR_U, "shr_u"),
+    (EQ, "eq"),
+    (NE, "ne"),
+    (LT_S, "lt_s"),
+    (LT_U, "lt_u"),
+    (LE_S, "le_s"),
+    (LE_U, "le_u"),
+    (CLZ, "clz"),
+    (CTZ, "ctz"),
+    (POPCNT, "popcnt"),
+    (EQZ, "eqz"),
+    (F_ADD, "f_add"),
+    (F_SUB, "f_sub"),
+    (F_MUL, "f_mul"),
+    (F_MIN, "f_min"),
+    (F_MAX, "f_max"),
+    (F_EQ, "f_eq"),
+    (F_NE, "f_ne"),
+    (F_LT, "f_lt"),
+    (F_LE, "f_le"),
+    (FLOOR, "floor"),
+    (CEIL, "ceil"),
+    (TRUNC, "trunc"),
+    (NEAREST, "nearest"),
+    (TO_INT, "to_int"),
+    (FROM_INT, "from_int"),
+    (F_DIV, "f_div"),
+    (SQRT, "sqrt"),
+];
+
+/// Whether an operation from 8 on uses `b`
+pub fn has_two(op: u8) -> bool {
+    !matches!(op, CLZ..=EQZ | FLOOR..=FROM_INT | SQRT)
+}
+
 /// How many registers each lane has
 pub const REGISTERS: usize = 64;
 /// How many units a list can have
@@ -123,8 +168,20 @@ pub fn value(op: u8, a: u32, b: u32) -> u32 {
         F_SUB => number(x - y),
         F_MUL => number(x * y),
         F_MIN | F_MAX if nan => number(f32::NAN),
-        F_MIN => if less { a } else { b },
-        F_MAX => if less { b } else { a },
+        F_MIN => {
+            if less {
+                a
+            } else {
+                b
+            }
+        }
+        F_MAX => {
+            if less {
+                b
+            } else {
+                a
+            }
+        }
         F_EQ => (x == y) as u32,
         F_NE => (x != y) as u32,
         F_LT => (x < y) as u32,

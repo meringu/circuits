@@ -1,7 +1,7 @@
 # A triangle, with a colour at each corner and a depth. What is nearer than what was drawn before covers it.
 #
-# The values of the job after the first two: the address of the depths, and then x, y, the depth, and red, green and blue from 0 to 255
-# each of three corners.
+# The values of the job after the first two: the address of the depths, and then x, y, the depth, and red, green and blue from 0 to
+# 255 for each of three corners.
 
 host value : i32 -> f32 from "job"
 host place : i32 -> i32 from "job"

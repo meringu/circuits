@@ -1,0 +1,68 @@
+# Three bouncing balls on a floor with squares, seen from the front. The third value of the job is the time in seconds.
+#
+# For each pixel, a ray goes from the eye to the nearest ball or the floor, and from there another one to the sun, to see
+# whether something is in between.
+
+import "sine.muru"
+
+type Vec = (f32, f32, f32)
+type Ball = Ball(middle : Vec, colour : Vec)
+type Hit = Hit(far : f32, normal : Vec, colour : Vec)
+
+host value : i32 -> f32 from "job"
+
+radius = 0.6
+sun = (0.5, 0.75, -0.43)
+never = 1000
+
+export pixel : (i32, i32) -> i32
+pixel(px, py) =
+  ray = (f32(px) / 640 - 0.5, 0.36 - f32(py) / 640, 0.9)
+  way = scale(ray, 1 / sqrt(dot(ray, ray)))
+  eye = (0, 1.2, -4)
+  hit = seen(eye, way)
+  place = add(eye, scale(way, hit.far))
+  light = max(0, dot(hit.normal, sun))
+  lit = if light > 0 and shaded(add(place, scale(hit.normal, 0.01))) then 0.25 else 0.25 + 0.75 * light
+  far = min(1, hit.far * hit.far / 400)
+  paint(if hit.far >= never then sky(way) else mix(scale(hit.colour, lit), sky(way), far))
+
+ball(0) = Ball((-1.3, bounce(0), 0), (0.9, 0.35, 0.25))
+ball(1) = Ball((0, bounce(0.35), 0.6), (0.95, 0.75, 0.25))
+ball(_) = Ball((1.3, bounce(0.7), 0), (0.2, 0.5, 0.75))
+
+bounce(late) = 0.6 + abs(sine.of((value(2) + late) * 2.2)) * 0.8
+
+seen(eye, way) = nearest(nearest(nearest(ground(eye, way), eye, way, ball(0)), eye, way, ball(1)), eye, way, ball(2))
+
+ground((x, y, z), (a, b, c)) =
+  far = -y / b
+  white = (i32(floor(x + a * far)) + i32(floor(z + c * far))) & 1 == 0
+  Hit(if b < 0 then far else never, (0, 1, 0), if white then (0.9, 0.88, 0.82) else (0.35, 0.4, 0.45))
+
+nearest(hit, eye, way, ball) =
+  far = distance(eye, way, ball)
+  normal = scale(sub(add(eye, scale(way, far)), ball.middle), 1 / radius)
+  if far < hit.far then Hit(far, normal, ball.colour) else hit
+
+# How far the ray goes until it is at the ball, or `never`
+distance(eye, way, ball) =
+  to = sub(ball.middle, eye)
+  along = dot(to, way)
+  half = along * along - dot(to, to) + radius * radius
+  far = along - sqrt(max(half, 0))
+  if half > 0 and far > 0 then far else never
+
+shaded(place) = blocked(place, 0) or blocked(place, 1) or blocked(place, 2)
+blocked(place, n) = distance(place, sun, ball(n)) < never
+
+sky((_, y, _)) = mix((0.85, 0.9, 0.95), (0.35, 0.55, 0.8), max(0, min(1, y * 2.5)))
+
+paint((r, g, b)) = (part(r) << 16) | (part(g) << 8) | part(b)
+part(c) = i32(min(1, max(0, c)) * 255)
+
+add((a, b, c), (x, y, z)) = (a + x, b + y, c + z)
+sub((a, b, c), (x, y, z)) = (a - x, b - y, c - z)
+scale((x, y, z), k) = (x * k, y * k, z * k)
+dot((a, b, c), (x, y, z)) = a * x + b * y + c * z
+mix(a, b, t) = add(a, scale(sub(b, a), t))

@@ -1,7 +1,7 @@
 //! Gives the same random inputs to the simulator and to the Verilog, which Icarus Verilog runs, and compares every
 //! output of every tick. Without `iverilog`, this fails.
 
-use circuits::{net::Net, open, run::Run, value::mask, verilog::verilog};
+use circuits::{graphics::compile::compile, load, net::Net, open, run::Run, value::mask, verilog::verilog};
 use std::path::Path;
 use std::process::Command;
 
@@ -24,18 +24,18 @@ impl Random {
     }
 }
 
-fn compare(net: &Net, ticks: usize) {
-    let mut random = Random(0x9e37_79b9_7f4a_7c15);
+/// `next` gives the inputs of a tick, from the outputs of the one before, and nothing at the end.
+fn compare(net: &Net, next: &mut dyn FnMut(&[u64]) -> Option<Vec<u64>>) {
     let mut run = Run::new(net);
     let (mut drive, mut expected) = (String::new(), String::new());
-    for _ in 0..ticks {
-        let inputs: Vec<u64> = net.inputs.iter().map(|i| random.next() & mask(i.width)).collect();
+    let mut out = vec![0; net.outputs.len()];
+    while let Some(inputs) = next(&out) {
         for (n, (i, v)) in net.inputs.iter().zip(&inputs).enumerate() {
             drive += &format!("i{n} = {}'h{v:x}; ", i.width);
         }
         drive += "#1 show; clk = 1; #1 clk = 0;\n";
-        let out: Vec<_> = run.tick(&inputs).iter().map(|v| format!("{v:x}")).collect();
-        expected += &(out.join(" ") + "\n");
+        out = run.tick(&inputs);
+        expected += &(out.iter().map(|v| format!("{v:x}")).collect::<Vec<_>>().join(" ") + "\n");
     }
     // The ports are connected in order, as Verilog doesn't allow every name.
     let mut regs = String::new();
@@ -58,7 +58,7 @@ fn compare(net: &Net, ticks: usize) {
         vec!["%0h"; show.len()].join(" "),
         show.join(", ")
     );
-    let folder = std::env::temp_dir().join(format!("circuits-{}-{}", net.name, std::process::id()));
+    let folder = std::env::temp_dir().join(format!("circuits-{}-{}-{}", net.name, expected.len(), std::process::id()));
     std::fs::create_dir_all(&folder).unwrap();
     std::fs::write(folder.join("bench.v"), bench).unwrap();
     std::fs::write(folder.join("circuit.v"), verilog(net)).unwrap();
@@ -88,8 +88,72 @@ fn every_circuit_is_the_same_in_verilog() {
         if circuits::widths::widths(&net).address.iter().any(|bits| *bits > 20) {
             continue;
         }
-        compare(&net, 5000);
+        let (mut random, mut ticks) = (Random(0x9e37_79b9_7f4a_7c15), 0);
+        compare(&net, &mut |_| {
+            ticks += 1;
+            (ticks <= 5000).then(|| net.inputs.iter().map(|i| random.next() & mask(i.width)).collect())
+        });
         circuits += 1;
     }
     assert!(circuits > 0);
+}
+
+/// The graphics processor draws two triangles, one behind the other.
+#[test]
+fn a_picture_is_the_same_in_verilog() {
+    const FROM: usize = 0x8000_0000;
+    const LIST: usize = 0x1000;
+    const JOBS: usize = 0x2000;
+    const PICTURE: u32 = 0x3000;
+    const DEPTHS: u32 = 0x4000;
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let net = open(&folder.join("hardware/graphics.muru")).unwrap_or_else(|e| panic!("{e}"));
+    let list = load(&folder.join("pictures/triangle.muru"), compile).unwrap_or_else(|e| panic!("{e}")).bytes();
+    let mut ram = vec![0u8; 0x8000];
+    ram[LIST..LIST + list.len()].copy_from_slice(&list);
+    ram[DEPTHS as usize..][..0x1000].copy_from_slice(&[9f32.to_le_bytes(); 0x400].concat());
+    let line = 20 * 4;
+    for (n, depth) in [3f32, 2.0].into_iter().enumerate() {
+        let next = if n == 0 { JOBS as u32 + 0x100 } else { 0 };
+        let corner = |x: f32, y: f32| [x, y, depth, x * 12.0, y * 15.0, 100.0].map(f32::to_bits);
+        let corners = [corner(1.0 + n as f32 * 4.0, 1.0), corner(18.5, 3.0), corner(9.0, 11.0)].concat();
+        let job = [next, LIST as u32, 0, 0, 20, 12, PICTURE, line, DEPTHS].into_iter().chain(corners);
+        let bytes: Vec<u8> = job.flat_map(u32::to_le_bytes).collect();
+        ram[JOBS + n * 0x100..][..bytes.len()].copy_from_slice(&bytes);
+    }
+
+    let input = |n: &str| net.inputs.iter().position(|i| i.name == n).unwrap();
+    let output = |n: &str| net.outputs.iter().position(|o| o.name == n).unwrap();
+    let mut inputs = vec![0; net.inputs.len()];
+    let (mut tick, mut waited) = (0, false);
+    compare(&net, &mut |out| {
+        tick += 1;
+        inputs[input("set.place")] = 16;
+        inputs[input("answer.ready")] = 0;
+        if let Some((place, value)) = [(0, FROM), (8, ram.len()), (16, JOBS)].get(tick - 1) {
+            [("set.on", 1), ("set.place", *place), ("set.data", *value as u64)]
+                .iter()
+                .for_each(|(n, v)| inputs[input(n)] = *v);
+            return Some(inputs.clone());
+        }
+        inputs[input("set.on")] = 0;
+        if tick > 5 && out[output("tell")] == 0 {
+            return None;
+        }
+        // The memory answers in the tick after the one with the request.
+        waited = tick > 4 && out[output("ask.on")] == 1 && !waited;
+        if waited {
+            let word = &mut ram[out[output("ask.address")] as usize - FROM..][..8];
+            inputs[input("answer.data")] = u64::from_le_bytes(word.try_into().unwrap());
+            if out[output("ask.write")] == 1 {
+                let (data, mask) = (out[output("ask.data")].to_le_bytes(), out[output("ask.mask")]);
+                (0..8).filter(|i| mask >> i & 1 == 1).for_each(|i| word[i] = data[i]);
+            }
+            inputs[input("answer.ready")] = 1;
+        }
+        Some(inputs.clone())
+    });
+    let drawn = ram[PICTURE as usize..][..line as usize * 12].chunks(4).filter(|p| **p != [0; 4]).count();
+    println!("{tick} ticks, {drawn} pixels");
+    assert!((60..200).contains(&drawn), "{drawn} pixels");
 }

@@ -5,7 +5,7 @@
 use crate::net::{Id, Net, Op, uses};
 use crate::widths::widths;
 use murulang::wasm::ValTy;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use wasm_encoder::{
     BlockType, CodeSection, ExportKind, ExportSection, Function, FunctionSection, Instruction as I, MemArg,
     MemArgTarget, MemorySection, MemoryType, Module, TypeSection, ValType,
@@ -38,6 +38,8 @@ fn places(net: &Net) -> Places {
 struct Scope {
     parent: usize,
     depth: usize,
+    /// The group that it is a side of, and whether that is the side for a condition that isn't 0
+    side: Option<(usize, bool)>,
     ops: Vec<Id>,
 }
 
@@ -56,22 +58,65 @@ struct Plan {
     groups: Vec<Group>,
     /// The group of each `Choose`
     group: Vec<Option<usize>>,
+    /// Of two groups in the same scope, the one that is worked out first because the other needs it
+    first: HashMap<(usize, usize), usize>,
 }
 
 impl Plan {
-    fn common(&self, mut a: usize, mut b: usize) -> usize {
-        while a != b {
-            if self.scopes[a].depth >= self.scopes[b].depth {
-                a = self.scopes[a].parent
-            } else {
-                b = self.scopes[b].parent
-            }
+    /// The scopes from the whole tick to this one
+    fn way(&self, mut at: usize) -> Vec<usize> {
+        let mut way = vec![at];
+        while at != 0 {
+            at = self.scopes[at].parent;
+            way.push(at);
         }
-        a
+        way.reverse();
+        way
     }
 
-    fn used(&mut self, id: Id, at: usize) {
-        self.home[id as usize] = Some(self.home[id as usize].map_or(at, |h| self.common(h, at)));
+    /// Where something has to be done that both scopes use. That is a scope around both, or one that comes earlier and always runs
+    /// if the later one does: what it has worked out is still there.
+    fn common(&mut self, net: &Net, a: usize, b: usize) -> usize {
+        if a == b {
+            return a;
+        }
+        let (a, b) = (self.way(a), self.way(b));
+        let shared = a.iter().zip(&b).take_while(|(a, b)| a == b).count();
+        let around = a[shared - 1];
+        let (a, b) = (&a[shared..], &b[shared..]);
+        let (Some(one), Some(other)) = (a.first(), b.first()) else { return around };
+        let group = |s: usize| self.scopes[s].side.expect("only the whole tick has none").0;
+        let (g, h) = (group(*one), group(*other));
+        let Some(first) = self.first(net, g, h) else { return around };
+        let (first, then) = if first == g { (a, b) } else { (b, a) };
+        let holds = |s: usize| self.scopes[s].side.map(|(g, side)| (self.groups[g].test, side));
+        let runs = first.iter().take_while(|s| then.iter().any(|t| holds(*t) == holds(**s)));
+        runs.last().copied().unwrap_or(around)
+    }
+
+    /// Which of two groups in the same scope is worked out first, if the other needs it
+    fn first(&mut self, net: &Net, g: usize, h: usize) -> Option<usize> {
+        let both = (g.min(h), g.max(h));
+        if let Some(first) = self.first.get(&both) {
+            return Some(*first);
+        }
+        let (of_g, of_h) = (&self.groups[g].members, &self.groups[h].members);
+        let first = if g == h {
+            return None;
+        } else if self.needs(net, of_h, of_g) {
+            g
+        } else if self.needs(net, of_g, of_h) {
+            h
+        } else {
+            return None;
+        };
+        self.first.insert(both, first);
+        Some(first)
+    }
+
+    fn used(&mut self, net: &Net, id: Id, at: usize) {
+        let home = self.home[id as usize].map_or(at, |h| self.common(net, h, at));
+        self.home[id as usize] = Some(home);
     }
 
     /// Whether working out `from` needs one of `to`, if each group so far is worked out in one go.
@@ -106,22 +151,23 @@ impl Plan {
 
 fn plan(net: &Net) -> Plan {
     let mut p = Plan {
-        scopes: vec![Scope { parent: 0, depth: 0, ops: vec![] }],
+        scopes: vec![Scope { parent: 0, depth: 0, side: None, ops: vec![] }],
         home: vec![None; net.ops.len()],
         groups: vec![],
         group: vec![None; net.ops.len()],
+        first: HashMap::new(),
     };
     let mut open: HashMap<(usize, Id), Vec<usize>> = HashMap::new();
-    net.ends().into_iter().for_each(|id| p.used(id, 0));
+    net.ends().into_iter().for_each(|id| p.used(net, id, 0));
     // Backwards, so that all uses of an operation are placed before it.
     for id in (0..net.ops.len() as Id).rev() {
         let Some(at) = p.home[id as usize] else { continue };
         p.scopes[at].ops.push(id);
         let Op::Choose(test, a, b) = net.ops[id as usize] else {
-            uses(net.ops[id as usize]).for_each(|u| p.used(u, at));
+            uses(net.ops[id as usize]).for_each(|u| p.used(net, u, at));
             continue;
         };
-        p.used(test, at);
+        p.used(net, test, at);
         let same = open.entry((at, test)).or_default();
         let fits = |g: &&usize| {
             let members = &p.groups[**g].members;
@@ -130,7 +176,8 @@ fn plan(net: &Net) -> Plan {
         let g = same.iter().find(fits).copied().unwrap_or_else(|| {
             let depth = p.scopes[at].depth + 1;
             let yes = p.scopes.len();
-            p.scopes.extend([0, 1].map(|_| Scope { parent: at, depth, ops: vec![] }));
+            let group = p.groups.len();
+            p.scopes.extend([true, false].map(|s| Scope { parent: at, depth, side: Some((group, s)), ops: vec![] }));
             p.groups.push(Group { test, members: vec![], yes, no: yes + 1 });
             same.push(p.groups.len() - 1);
             p.groups.len() - 1
@@ -138,11 +185,44 @@ fn plan(net: &Net) -> Plan {
         p.groups[g].members.push(id);
         p.group[id as usize] = Some(g);
         let (yes, no) = (p.groups[g].yes, p.groups[g].no);
-        p.used(a, yes);
-        p.used(b, no);
+        p.used(net, a, yes);
+        p.used(net, b, no);
     }
     p.scopes.iter_mut().for_each(|s| s.ops.reverse());
     p
+}
+
+/// An operation needs more than so many others before leaving it out is worth a branch.
+const WORTH: usize = 12;
+
+const AND: u16 = 0x71;
+const OR: u16 = 0x72;
+
+/// The same circuit, but where `and` and `or` of two bits have one that takes much longer to work out, the other one
+/// chooses whether that happens.
+fn lazy(net: &Net) -> Net {
+    let mut net = net.with_bits();
+    // How many operations a value needs, up to `most`
+    let size = |net: &Net, id: Id, most: usize| {
+        let (mut seen, mut todo) = (HashSet::from([id]), vec![id]);
+        while let Some(id) = todo.pop().filter(|_| seen.len() <= most) {
+            todo.extend(uses(net.ops[id as usize]).filter(|u| seen.insert(*u)));
+        }
+        seen.len()
+    };
+    let bits = widths(&net).full;
+    for i in 0..net.ops.len() {
+        let Op::Two(code @ (AND | OR), a, b) = net.ops[i] else { continue };
+        if [a, b].iter().any(|v| bits[*v as usize] > 1 || net.constant(*v).is_some()) {
+            continue;
+        }
+        let (of_a, of_b) = (size(&net, a, 4 * WORTH), size(&net, b, 4 * WORTH));
+        let (test, other) = if of_a <= of_b { (a, b) } else { (b, a) };
+        if of_a.abs_diff(of_b) > WORTH {
+            net.ops[i] = if code == AND { Op::Choose(test, other, 0) } else { Op::Choose(test, 1, other) };
+        }
+    }
+    net
 }
 
 fn val(ty: ValTy) -> ValType {
@@ -303,6 +383,7 @@ impl Writer<'_> {
 }
 
 pub fn wasm(net: &Net) -> (Vec<u8>, Places) {
+    let net = &lazy(net);
     let places = places(net);
     // Local 0 is the number of ticks, 1 how many are done, then the registers, and then the operations.
     let mut types = vec![ValType::I64];

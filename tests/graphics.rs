@@ -109,9 +109,7 @@ impl Both {
             self.quick.module(Request { write: true, address: GRAPHICS + place, data: value, mask: 0xff });
         }
         let error = self.circuit.run();
-        let mut tell = |place| {
-            self.quick.module(Request { write: false, address: GRAPHICS + place, data: 0, mask: 0 })
-        };
+        let mut tell = |place| self.quick.module(Request { write: false, address: GRAPHICS + place, data: 0, mask: 0 });
         assert_eq!((tell(16), tell(24)), (0, error), "{what}");
         let differs = self.circuit.ram.iter().zip(self.quick.ram()).position(|(a, b)| a != b);
         if let Some(at) = differs {
@@ -271,6 +269,12 @@ fn pictures() {
     both.job(JOB, 0, LIST, [0, 0, 50, 40], &[target[0], target[1], 1.5f32.to_bits()]);
     both.run(0, SIZE, JOB, "plasma");
     println!("{} ticks for 50 by 40 pixels", both.circuit.ticks - before);
+
+    // A part of the picture with a ball and the floor
+    list(&mut both, "spheres");
+    let up = target[0].wrapping_sub(200 * line as u32 + 100 * 4);
+    both.job(JOB, 0, LIST, [100, 200, 50, 40], &[up, target[1], 1.5f32.to_bits()]);
+    both.run(0, SIZE, JOB, "spheres");
 
     list(&mut both, "triangle");
     let depths = PICTURE + 0x8000;

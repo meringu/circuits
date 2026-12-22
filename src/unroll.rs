@@ -200,10 +200,11 @@ impl Build<'_> {
                 let ([at], [item]) = (&args[..], &f.results[..]) else {
                     return Err(format!("the memory `{field}` has to take one address and give one number"));
                 };
-                let m = self.net.memories.iter().position(|m| m.name == *field && m.item == *item).unwrap_or_else(|| {
-                    self.net.memories.push(Memory { name: field.clone(), item: *item, write: None });
-                    self.net.memories.len() - 1
-                });
+                let m =
+                    self.net.memories.iter().position(|m| m.name == *field && m.item == *item).unwrap_or_else(|| {
+                        self.net.memories.push(Memory { name: field.clone(), item: *item, write: None });
+                        self.net.memories.len() - 1
+                    });
                 return Ok(vec![self.net.push(Op::Read(m as u32, *at), *item)]);
             }
             _ => return Err(format!("a circuit can't use `{}`", f.name)),
@@ -298,7 +299,10 @@ impl Build<'_> {
             return Err(if name.starts_with("div") || name.starts_with("rem") {
                 "a picture can't divide whole numbers: use shifts, or `f32`".into()
             } else {
-                format!("a picture can only use `i32`, `f32` and `bool`, and not `{}`", murulang::wasm::op::info(code).name)
+                format!(
+                    "a picture can only use `i32`, `f32` and `bool`, and not `{}`",
+                    murulang::wasm::op::info(code).name
+                )
             });
         }
         if value::known(code) {

@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>Screen</title>
+<style>
+  html { color-scheme: dark; height: 100%; background: #1c1c1e }
+  body { margin: 0; height: 100%; display: grid; place-items: center }
+  canvas { width: min(100vw, 100vh * 4 / 3, 1280px); background: black; image-rendering: pixelated; outline: none }
+  p { position: fixed; bottom: 0; color: #ccc; font: 14px system-ui }
+</style>
+<canvas width="640" height="480" tabindex="0" aria-label="The screen of the computer. What you type goes to it."></canvas>
+<p role="status" hidden>The computer is off.</p>
+<script type="module">
+  const canvas = document.querySelector("canvas");
+  const status = document.querySelector("p");
+  const context = canvas.getContext("2d", { alpha: false });
+  canvas.focus();
+
+  const escapes = {
+    Enter: "\r", Backspace: "\x7f", Tab: "\t", Escape: "\x1b", ArrowUp: "\x1b[A", ArrowDown: "\x1b[B",
+    ArrowRight: "\x1b[C", ArrowLeft: "\x1b[D", Home: "\x1b[H", End: "\x1b[F", Delete: "\x1b[3~",
+    PageUp: "\x1b[5~", PageDown: "\x1b[6~",
+  };
+  // One request after the other, so that the letters stay in order
+  let sent = Promise.resolve();
+  const send = (text) => {
+    sent = sent.then(() => fetch("/keys", { method: "POST", body: text })).catch(() => {});
+  };
+  canvas.addEventListener("keydown", (e) => {
+    if (e.metaKey || e.isComposing) return;
+    let text = escapes[e.key];
+    if (e.ctrlKey && !e.altKey && /^[a-z]$/i.test(e.key)) text = String.fromCharCode(e.key.toUpperCase().charCodeAt(0) - 64);
+    else if (!text && [...e.key].length === 1) text = e.key;
+    if (!text) return;
+    e.preventDefault();
+    send(text);
+  });
+  canvas.addEventListener("paste", (e) => send(e.clipboardData.getData("text").replaceAll(/\r?\n/g, "\r")));
+
+  let seen = 0;
+  while (true) {
+    try {
+      const answer = await fetch(`/picture?${seen}`);
+      const pixels = new Uint8ClampedArray(await answer.arrayBuffer());
+      status.hidden = true;
+      if (pixels.length) {
+        seen = Number(answer.headers.get("Picture"));
+        // Blue comes first in memory, and red here.
+        for (let i = 0; i < pixels.length; i += 4) {
+          [pixels[i], pixels[i + 2], pixels[i + 3]] = [pixels[i + 2], pixels[i], 255];
+        }
+        context.putImageData(new ImageData(pixels, 640, 480), 0, 0);
+      }
+    } catch {
+      status.hidden = false;
+      seen = 0;
+      await new Promise((done) => setTimeout(done, 1000));
+    }
+  }
+</script>
+</html>

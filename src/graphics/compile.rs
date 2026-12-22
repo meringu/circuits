@@ -27,6 +27,32 @@ impl List {
     }
 }
 
+impl std::fmt::Display for List {
+    /// One operation in each line, with the registers as `r` and a number
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        let mut at = 0;
+        while let Some(code) = self.units.get(at) {
+            if at == self.once {
+                writeln!(f, "for each 8 pixels:")?;
+            }
+            let Unit { op, to, a, b, c } = Unit::from(*code);
+            let name = list::NAMES.iter().find(|n| n.0 == op).map_or("?", |n| n.1);
+            let next = self.units.get(at + 1).copied().unwrap_or(0);
+            match op {
+                list::CONST => writeln!(f, "  r{to} = {:#x} or {:?}", next, f32::from_bits(next))?,
+                list::LOAD => writeln!(f, "  r{to} = memory at r{a} + {}", Unit::from(*code).offset())?,
+                list::STORE => writeln!(f, "  memory at r{a} = r{b}")?,
+                list::STORE_IF => writeln!(f, "  memory at r{a} = r{b} if r{c}")?,
+                list::CHOOSE => writeln!(f, "  r{to} = if r{c} then r{a} else r{b}")?,
+                _ if list::has_two(op) => writeln!(f, "  r{to} = {name} r{a} r{b}")?,
+                _ => writeln!(f, "  r{to} = {name} r{a}")?,
+            }
+            at += if op == list::CONST { 2 } else { 1 };
+        }
+        Ok(())
+    }
+}
+
 /// The operation for an instruction, and whether its operands change places
 fn plain(code: u16) -> Option<(u8, bool)> {
     use list::*;
