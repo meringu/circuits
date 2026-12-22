@@ -37,12 +37,23 @@ of its size is an error.
 - `hardware/processor.muru` is the processor without the computer. `tests/verilog.rs` compares it with its Verilog on random
   inputs, which are seldom valid programs. No program has been run on the Verilog yet.
 - Without the WebAssembly mode, Yosys and nextpnr needed 10,400 lookup tables for it on an ECP5-85, and estimated 21 MHz. No
-  FPGA has been tried.
+  FPGA has been tried. With that mode Yosys counts 82,272 lookup tables and 16,448 small memories, so it no longer fits: the
+  cache and the 1024 items of the stack are read in the same tick, which the large memory blocks of an FPGA can't do.
 - The simulator does 15 to 22 million ticks in a second (2026-12-22, one core of ub01, with other work on the machine).
 
-MuruOS starts on it, from `cargo xtask kernel-riscv64` in its repository, with files in memory only. Measured on 2026-12-22,
-when MuruOS interprets its programs: 3 seconds to the prompt, 0.2 for `echo hi`, 1.7 for `ls /bin`, 2.6 for
-`seq 1 300 | grep 77` (5 in one of two runs), and 81 to 84 to compile and run `hello.muru`.
+MuruOS starts on it, from `cargo xtask kernel-riscv64` in its repository, with files in memory only. Seconds on 2026-12-22,
+at 13 million ticks in a second for the second and third column:
+
+| | with an interpreter in the kernel | the first time | again |
+|---|---|---|---|
+| to the prompt | 3 | 5.4 | |
+| `echo hi` | 0.2 | 0.1 | less than 0.1 |
+| `ls /bin` | 1.7 | 0.4 | 0.1 |
+| `seq 1 300 \| grep 77` | 2.6 | 0.5 | 0.1 |
+| compile and run `hello.muru` | 81 to 84 | 15.5 | 4.5 |
+
+The kernel keeps the prepared code of 4 MB of modules, which is why the second time is faster. In the first compilation,
+194 of 219 million ticks went to preparing 627 functions, and 24 million to running them.
 
 The memory writes 8 bytes at once, after putting the new bytes among the old ones in the same tick. The memory blocks of
 an FPGA can't read and write like that, so the computer needs another memory there.
@@ -135,8 +146,7 @@ aren't supported. `return_call_indirect` is a call and a return, so it uses the 
 ## Next
 
 1. **A disk and a network card**, each a module on the bus.
-2. **MuruOS on the WebAssembly mode.** Its kernel still interprets programs.
-3. **A graphics processor** that runs one list of operations for many pixels at the same time, and a screen.
+2. **A graphics processor** that runs one list of operations for many pixels at the same time, and a screen.
 
 Simulating each wire is slow. So each module can have a second version that is only fast: the processor turned into
 WebAssembly while it runs, user programs given to the browser's own WebAssembly engine, graphics given to the graphics card.

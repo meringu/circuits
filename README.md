@@ -32,10 +32,9 @@ cargo run -- size hardware/counter.muru      # operations, wires, bits of state
 cargo test                                   # needs Icarus Verilog (iverilog)
 ```
 
-`hardware/computer.muru` is a computer with a 64-bit RISC-V processor. It runs compiled C programs, and passes 102 of the 105
-official tests in `tests/riscv`. [MuruOS](https://muruos.henare.dev) starts on it in 3 seconds, and its shell and compiler
-work. The processor also runs WebAssembly programs itself, and passes 19,968 checks of the official tests in `tests/wasm`.
-MuruOS doesn't use that yet: it still interprets its programs. [docs/design.md](docs/design.md) says how all this works, and
-what is missing.
+`hardware/computer.muru` is a computer with a 64-bit RISC-V processor. It passes 102 of the 105 official tests in `tests/riscv`.
+The kernel of an operating system runs on that, and enters WebAssembly programs with one instruction: the processor runs their
+steps itself. 19,968 checks of the official WebAssembly tests in `tests/wasm` pass. [MuruOS](https://muruos.henare.dev) starts
+on it in about 5 seconds, and its shell and compiler work. [docs/design.md](docs/design.md) says how, and what is missing.
 
 The first version, from 2015, was a Ruby gem. It is in the history up to `d458865`.

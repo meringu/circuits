@@ -18,8 +18,8 @@ use alloc::vec::Vec;
 use core::ops::Range;
 use steps::{help, step};
 use wasmparser::{
-    ConstExpr, DataKind, ElementItems, ElementKind, ExternalKind, FunctionBody, Operator, Parser, Payload, TypeRef,
-    ValType, ValidPayload, Validator, ValidatorResources, WasmFeatures,
+    ConstExpr, DataKind, ElementItems, ElementKind, ExternalKind, FuncValidatorAllocations, FunctionBody, Operator,
+    Parser, Payload, TypeRef, ValType, ValidPayload, Validator, ValidatorResources, WasmFeatures,
 };
 
 /// The most items of the stack that a function can use, for its locals and values: the processor holds 1024.
@@ -84,14 +84,23 @@ struct Data {
     bytes: Range<usize>,
 }
 
+/// What preparing a function needs, kept for the next one
+#[derive(Default)]
+struct Room {
+    checker: FuncValidatorAllocations,
+    units: Vec<u16>,
+}
+
 pub struct Module {
     wasm: Vec<u8>,
+    room: Room,
     resources: Option<ValidatorResources>,
     types: Vec<Type>,
     functions: Vec<Function>,
     code: Vec<u64>,
     /// How many units of the code are in use
     units: usize,
+    /// What the globals are at the start. Each program needs its own copy.
     pub globals: Vec<u64>,
     /// What the processor needs to know about each function in it
     pub table: Vec<u64>,
@@ -119,6 +128,7 @@ impl Module {
     pub fn new(wasm: Vec<u8>, number: &dyn Fn(&str, &str) -> Option<usize>) -> Result<Module, String> {
         let mut m = Module {
             wasm: Vec::new(),
+            room: Room::default(),
             resources: None,
             types: Vec::new(),
             functions: Vec::new(),
@@ -259,6 +269,8 @@ impl Module {
                 _ => {}
             }
         }
+        // Most functions become a little larger.
+        m.code.reserve(wasm.len() / 4);
         m.wasm = wasm;
         m.stubs();
         for (at, items) in elements {
@@ -330,9 +342,15 @@ impl Module {
         *word = *word & !(0xffff << by) | (unit as u64) << by;
     }
 
-    /// The code so far. It changes with `prepare` and `entry`, and the processor has to know.
+    /// The code so far. It changes with `prepare` and `entry`, and can be in another place
+    /// then, which the processor has to know.
     pub fn code(&self) -> &[u64] {
         &self.code
+    }
+
+    /// How many units of code there are, which is more whenever some of it is different
+    pub fn size(&self) -> usize {
+        self.units
     }
 
     /// The function that an unprepared one is about, from the place after the step that asks for it
@@ -371,7 +389,10 @@ impl Module {
             return Ok(());
         }
         let units = if f.import.is_none() {
-            function::prepare(self, function)?
+            let mut room = core::mem::take(&mut self.room);
+            let units = function::prepare(self, function, &mut room);
+            self.room = room;
+            units?
         } else {
             let t = &self.types[f.kind];
             let mut units: Vec<u16> = (0..t.params).map(|i| step::GET | i << 8).collect();
@@ -380,6 +401,7 @@ impl Module {
         };
         let place = self.functions[function as usize].locals as u16 + 1;
         let at = self.add(&units);
+        self.room.units = units;
         let from = stub(function);
         let far = at - from;
         for (i, unit) in [step::FAR, place, far as u16, (far >> 16) as u16].into_iter().enumerate() {
@@ -400,9 +422,11 @@ impl Module {
         Ok(())
     }
 
-    /// What `memory.init` does with the arguments of `help::INIT`. False if some of it is outside.
-    pub fn init(&self, [to, from, size, part]: [u64; 4], memory: &mut [u8]) -> bool {
-        let bytes = self.data.get(part as usize).map_or(0..0, |d| if d.at.is_some() { 0..0 } else { d.bytes.clone() });
+    /// What `memory.init` does with the arguments of `help::INIT`. False if some of it is outside. After `data.drop`, which
+    /// each program has to remember itself, `dropped` is true and nothing is left.
+    pub fn init(&self, [to, from, size, part]: [u64; 4], dropped: bool, memory: &mut [u8]) -> bool {
+        let left = self.data.get(part as usize).filter(|d| d.at.is_none() && !dropped);
+        let bytes = left.map_or(0..0, |d| d.bytes.clone());
         let (to, from, size) = (to as usize, from as usize, size as usize);
         match (memory.get_mut(to..to + size), self.wasm[bytes].get(from..from + size)) {
             (Some(to), Some(from)) => {
@@ -413,9 +437,8 @@ impl Module {
         }
     }
 
-    /// What `data.drop` does
-    pub fn forget(&mut self, part: u64) {
-        self.data[part as usize].bytes = 0..0;
+    pub fn wasm(&self) -> &[u8] {
+        &self.wasm
     }
 }
 

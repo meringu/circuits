@@ -104,6 +104,8 @@ pub struct Program {
     pub machine: Machine,
     pub module: Module,
     pages: usize,
+    /// The parts of the data that `data.drop` was called for
+    dropped: Vec<u64>,
     /// The ticks that the processor was in the program
     pub ticks: u64,
     /// How often the kernel had to do something
@@ -141,7 +143,7 @@ impl Program {
         module.fill(memory)?;
         put_all(ram, GLOBALS, &module.globals);
         put_all(ram, TABLE, &module.table);
-        Ok(Program { machine, module, pages, ticks: 0, exits: 0, share: 0, changed: true })
+        Ok(Program { machine, module, pages, dropped: vec![], ticks: 0, exits: 0, share: 0, changed: true })
     }
 
     pub fn memory(&mut self) -> &mut [u8] {
@@ -179,11 +181,12 @@ impl Program {
                 }
                 (cause::HOST, help::INIT) => {
                     let memory = &mut ram[MEMORY..MEMORY + self.pages * PAGE];
-                    if !self.module.init([args[0], args[1], args[2], args[3]], memory) {
+                    let dropped = self.dropped.contains(&args[3]);
+                    if !self.module.init([args[0], args[1], args[2], args[3]], dropped, memory) {
                         return Err(message(cause::MEMORY).into());
                     }
                 }
-                (cause::HOST, help::DROP) => self.module.forget(args[0]),
+                (cause::HOST, help::DROP) => self.dropped.push(args[0]),
                 (cause::HOST, n) if n >= help::FLOAT => {
                     value = Some(float::work(n - help::FLOAT, &args).map_err(message)?);
                 }

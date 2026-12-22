@@ -1,12 +1,13 @@
 //! One function
 
 use crate::steps::{help, step};
-use crate::{MOST, Module, features, stub, text};
+use crate::{MOST, Module, Room, features, stub, text};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::mem::take;
 use wasmparser::{
-    BinaryReader, BlockType, FrameKind, FuncToValidate, FuncValidator, FunctionBody, Operator, OperatorsReader,
+    BinaryReader, BlockType, FrameKind, FuncToValidate, FuncValidator, FunctionBody, OperatorsReader,
     ValidatorResources,
 };
 
@@ -48,6 +49,45 @@ struct Writer<'a> {
     zero: Vec<bool>,
 }
 
+/// The bytes of a step, which were checked
+struct Bytes<'a>(&'a [u8]);
+
+impl Bytes<'_> {
+    fn byte(&mut self) -> u8 {
+        let byte = self.0[0];
+        self.0 = &self.0[1..];
+        byte
+    }
+
+    fn number(&mut self) -> u32 {
+        let (mut n, mut by) = (0, 0);
+        loop {
+            let byte = self.byte();
+            n |= (byte as u32 & 0x7f) << by;
+            if byte < 0x80 {
+                return n;
+            }
+            by += 7;
+        }
+    }
+
+    fn signed(&mut self) -> i64 {
+        let (mut n, mut by) = (0, 0);
+        loop {
+            let byte = self.byte();
+            n |= (byte as i64 & 0x7f) << by;
+            by += 7;
+            if byte < 0x80 {
+                return if byte & 0x40 != 0 && by < 64 { n | -1 << by } else { n };
+            }
+        }
+    }
+
+    fn fixed(&mut self, size: usize) -> u64 {
+        (0..size).fold(0, |n, i| n | (self.byte() as u64) << (8 * i))
+    }
+}
+
 type Checker = FuncValidator<ValidatorResources>;
 
 /// Where a branch goes: which of the open blocks, how many values it keeps, and where these go
@@ -59,14 +99,14 @@ struct Target {
     stays: bool,
 }
 
-pub fn prepare(module: &Module, function: u32) -> Result<Vec<u16>, String> {
-    match write(module, function, false)? {
+pub fn prepare(module: &Module, function: u32, room: &mut Room) -> Result<Vec<u16>, String> {
+    match write(module, function, false, room)? {
         Some(units) => Ok(units),
-        None => write(module, function, true)?.ok_or("a function is too large".into()),
+        None => write(module, function, true, room)?.ok_or("a function is too large".into()),
     }
 }
 
-fn write(module: &Module, index: u32, long: bool) -> Result<Option<Vec<u16>>, String> {
+fn write(module: &Module, index: u32, long: bool, room: &mut Room) -> Result<Option<Vec<u16>>, String> {
     let f = &module.functions[index as usize];
     let check = FuncToValidate {
         resources: module.resources.clone().ok_or("it has no functions")?,
@@ -74,7 +114,7 @@ fn write(module: &Module, index: u32, long: bool) -> Result<Option<Vec<u16>>, St
         ty: f.kind as u32,
         features: features(),
     };
-    let mut check = check.into_validator(Default::default());
+    let mut check = check.into_validator(take(&mut room.checker));
     let body = FunctionBody::new(BinaryReader::new(&module.wasm[f.body.clone()], f.body.start as u64));
     let mut reader = body.get_binary_reader();
     check.read_locals(&mut reader).map_err(text)?;
@@ -86,9 +126,10 @@ fn write(module: &Module, index: u32, long: bool) -> Result<Option<Vec<u16>>, St
     }
     let mut set = alloc::vec![false; f.locals];
     set[..t.params as usize].fill(true);
+    room.units.clear();
     let mut w = Writer {
         module,
-        units: Vec::new(),
+        units: take(&mut room.units),
         blocks: alloc::vec![Block { start: None, holes: Vec::new(), other: None, set: 0 }],
         base: f.locals + 1,
         results: t.results as usize,
@@ -100,23 +141,30 @@ fn write(module: &Module, index: u32, long: bool) -> Result<Option<Vec<u16>>, St
     };
     while !reader.eof() {
         let at = reader.original_position();
-        let op = reader.read().map_err(text)?;
-        w.step(&mut check, at, &op)?;
+        let height = check.operand_stack_height() as usize;
+        let dead = check.get_control_frame(0).is_none_or(|f| f.unreachable);
+        reader.visit_operator(&mut check.visitor(at)).map_err(text)?.map_err(text)?;
+        let mut bytes = Bytes(&module.wasm[at as usize..]);
+        w.step(&check, height, dead, &mut bytes)?;
         if w.base + check.operand_stack_height() as usize > MOST {
             return Err("a function needs too much of the stack".into());
         }
     }
-    let end = check.visitor(reader.original_position());
-    reader.get_binary_reader().finish_expression(&end).map_err(text)?;
+    reader.get_binary_reader().finish_expression(&check.visitor(reader.original_position())).map_err(text)?;
+    room.checker = check.into_allocations();
     if w.too_far {
         return Ok(None);
     }
-    let body = core::mem::take(&mut w.units);
-    for i in (0..f.locals).filter(|i| w.zero[*i]).collect::<Vec<_>>() {
-        w.units.push(step::CONST_I32);
-        w.numbered(step::SET, i as u32);
+    if w.zero.contains(&true) {
+        let body = take(&mut w.units);
+        for i in 0..f.locals {
+            if w.zero[i] {
+                w.units.push(step::CONST_I32);
+                w.numbered(step::SET, i as u32);
+            }
+        }
+        w.units.extend(body);
     }
-    w.units.extend(body);
     Ok(Some(w.units))
 }
 
@@ -251,16 +299,16 @@ impl Writer<'_> {
         Hole::Near(self.units.len() - 2)
     }
 
-    fn step(&mut self, check: &mut Checker, at: u64, op: &Operator) -> Result<(), String> {
-        let dead = check.get_control_frame(0).is_none_or(|f| f.unreachable);
-        let height = check.operand_stack_height() as usize;
-        check.op(at, op).map_err(text)?;
-        match op {
-            Operator::Block { .. } | Operator::Loop { .. } | Operator::If { .. } => {
-                self.blocks.push(Block { start: None, holes: Vec::new(), other: None, set: self.order.len() });
+    /// `height` and `dead` are from before the step: how many values there were, and whether nothing gets there.
+    fn step(&mut self, check: &Checker, height: usize, dead: bool, from: &mut Bytes) -> Result<(), String> {
+        let code = from.byte() as u16;
+        match code {
+            0x02..=0x04 => {
+                let set = self.order.len();
+                self.blocks.push(Block { start: None, holes: Vec::new(), other: None, set });
             }
-            Operator::End => return self.end(dead),
-            Operator::Else => {
+            0x0b => return self.end(dead),
+            0x05 => {
                 self.forget();
                 if !dead {
                     let hole = if self.long { self.far_hole(self.base + height) } else { self.skip(step::BR) };
@@ -276,110 +324,24 @@ impl Writer<'_> {
         if dead {
             return Ok(());
         }
-        match *op {
-            Operator::Nop | Operator::Block { .. } => {}
-            Operator::Loop { .. } => self.block().start = Some(self.units.len()),
-            Operator::If { .. } => {
-                let hole = if self.long {
-                    let over = self.skip(step::BR_IF);
-                    let hole = self.far_hole(self.base + height - 1);
-                    self.fill(over);
-                    hole
-                } else {
-                    self.skip(step::UNLESS)
-                };
-                self.block().other = Some(hole);
-            }
-            Operator::Unreachable => self.units.push(0),
-            Operator::Br { relative_depth } => {
-                let t = self.target(check, relative_depth, height);
-                if !self.near(step::BR, &t) {
-                    self.far(&t)?;
-                }
-            }
-            Operator::BrIf { relative_depth } => {
-                let t = self.target(check, relative_depth, height - 1);
-                if !self.near(step::BR_IF, &t) {
-                    let over = self.skip(step::UNLESS);
-                    self.far(&t)?;
-                    self.fill(over);
-                }
-            }
-            Operator::BrTable { ref targets } => {
-                self.units.push(step::BR_TABLE);
-                self.units.extend(halves(targets.len()));
-                let all: Result<Vec<u32>, _> = targets.targets().collect();
-                for depth in all.map_err(text)?.into_iter().chain([targets.default()]) {
-                    let end = self.units.len() + 4;
-                    let t = self.target(check, depth, height - 1);
-                    self.far(&t)?;
-                    self.units.resize(end, 0);
-                }
-            }
-            Operator::Return => self.back()?,
-            Operator::Call { function_index: f } => self.call(f)?,
-            Operator::ReturnCall { function_index: f } => {
-                let function = &self.module.functions[f as usize];
-                if function.import.is_some() {
-                    self.call(f)?;
-                    return self.back();
-                }
-                let params = self.module.types[function.kind].params;
-                self.units.extend([step::RETURN_CALL | params << 8, self.base as u16 - 1, function.locals as u16]);
-                self.units.extend(halves(function.at.unwrap_or(stub(f))));
-            }
-            Operator::CallIndirect { type_index, .. } => self.call_indirect(type_index),
-            // The stack grows with these: a function can't call itself like this without end.
-            Operator::ReturnCallIndirect { type_index, .. } => {
-                self.call_indirect(type_index);
-                self.back()?;
-            }
-            Operator::LocalGet { local_index: l } => {
+        match code {
+            // `local.get`, `local.set` and `local.tee`
+            0x20 => {
+                let l = from.number();
                 self.zero[l as usize] |= !self.set[l as usize];
                 self.numbered(step::GET, l);
             }
-            Operator::LocalSet { local_index: l } => {
+            0x21 | 0x22 => {
+                let l = from.number();
                 self.has_value(l);
-                self.numbered(step::SET, l);
+                self.numbered(code, l);
             }
-            Operator::LocalTee { local_index: l } => {
-                self.has_value(l);
-                self.numbered(step::TEE, l);
-            }
-            Operator::GlobalGet { global_index } => self.numbered(step::GLOBAL_GET, global_index),
-            Operator::GlobalSet { global_index } => self.numbered(step::GLOBAL_SET, global_index),
-            Operator::I32Const { value } => self.constant(value as u32),
-            Operator::I64Const { value } => self.constant_64(value as u64),
-            Operator::F32Const { value } => self.constant(value.bits()),
-            Operator::F64Const { value } => self.constant_64(value.bits()),
-            Operator::TypedSelect { .. } => self.units.push(step::SELECT),
-            Operator::MemoryGrow { .. } => self.host(1, help::GROW),
-            Operator::MemoryCopy { .. } => self.units.push(step::COPY),
-            Operator::MemoryFill { .. } => self.units.push(step::FILL),
-            Operator::MemoryInit { data_index, .. } => {
-                self.constant(data_index);
-                self.host(4, help::INIT);
-            }
-            Operator::DataDrop { data_index } => {
-                self.constant(data_index);
-                self.host(1, help::DROP);
-            }
-            _ => return self.plain(at as usize, height - check.operand_stack_height() as usize, op),
-        }
-        Ok(())
-    }
-
-    /// Steps whose first byte says everything, except for the offset of a load or store
-    fn plain(&mut self, at: usize, less: usize, op: &Operator) -> Result<(), String> {
-        let code = self.module.wasm[at] as u16;
-        match code {
-            0x1a | 0x1b | 0x3f => self.units.push(code),
+            0x41 => self.constant(from.signed() as u32),
+            0x42 => self.constant_64(from.signed() as u64),
+            // Loads and stores: the alignment, and then the offset
             0x28..=0x3e => {
-                let n = &self.module.wasm[at + 1..];
-                let mut n = BinaryReader::new(n, 0);
-                // The alignment, and then the offset
-                n.read_var_u32().map_err(text)?;
-                let offset = n.read_var_u32().map_err(text)?;
+                from.number();
+                let offset = from.number();
                 // Numbers with a fraction are loaded and stored like the others.
                 let step = match code {
                     0x2a => 0x28,
@@ -390,15 +352,96 @@ impl Writer<'_> {
                 };
                 self.numbered(step, offset);
             }
-            // These change the type, but not the bits.
+            // `reinterpret` and an `i32` as an `i64` without a sign change the type, but not the bits.
             0xad | 0xbc..=0xbf => {}
             0x45..=0x5a | 0x67..=0x8a | 0xa7 | 0xac | 0xc0..=0xc4 => self.units.push(code),
-            // Floating-point numbers. Each step has one result.
-            0x5b..=0x66 | 0x8b..=0xbb => self.host(less + 1, help::FLOAT | code),
-            0xfc if self.module.wasm[at + 1] < 8 => {
-                self.host(1, help::FLOAT | 0x100 | self.module.wasm[at + 1] as u16);
+            // `unreachable`, `drop`, `select` and `memory.size`
+            0x00 | 0x1a | 0x1b | 0x3f => self.units.push(code),
+            0x1c => self.units.push(step::SELECT),
+            // `nop` and `block`
+            0x01 | 0x02 => {}
+            // `loop`
+            0x03 => self.block().start = Some(self.units.len()),
+            // `if`
+            0x04 => {
+                let hole = if self.long {
+                    let over = self.skip(step::BR_IF);
+                    let hole = self.far_hole(self.base + height - 1);
+                    self.fill(over);
+                    hole
+                } else {
+                    self.skip(step::UNLESS)
+                };
+                self.block().other = Some(hole);
             }
-            _ => return Err(format!("it uses {op:?}, which isn't supported")),
+            0x0c => {
+                let t = self.target(check, from.number(), height);
+                if !self.near(step::BR, &t) {
+                    self.far(&t)?;
+                }
+            }
+            0x0d => {
+                let t = self.target(check, from.number(), height - 1);
+                if !self.near(step::BR_IF, &t) {
+                    let over = self.skip(step::UNLESS);
+                    self.far(&t)?;
+                    self.fill(over);
+                }
+            }
+            0x0e => {
+                let count = from.number();
+                self.units.push(step::BR_TABLE);
+                self.units.extend(halves(count));
+                for _ in 0..=count {
+                    let end = self.units.len() + 4;
+                    let t = self.target(check, from.number(), height - 1);
+                    self.far(&t)?;
+                    self.units.resize(end, 0);
+                }
+            }
+            0x0f => self.back()?,
+            0x10 => self.call(from.number())?,
+            0x11 => self.call_indirect(from.number()),
+            // `return_call`
+            0x12 => {
+                let f = from.number();
+                let function = &self.module.functions[f as usize];
+                if function.import.is_some() {
+                    self.call(f)?;
+                    return self.back();
+                }
+                let params = self.module.types[function.kind].params;
+                self.units.extend([step::RETURN_CALL | params << 8, self.base as u16 - 1, function.locals as u16]);
+                self.units.extend(halves(function.at.unwrap_or(stub(f))));
+            }
+            // `return_call_indirect`. The stack grows with these: a function can't call itself like this without end.
+            0x13 => {
+                self.call_indirect(from.number());
+                self.back()?;
+            }
+            0x23 | 0x24 => self.numbered(code, from.number()),
+            0x40 => self.host(1, help::GROW),
+            0x43 => self.constant(from.fixed(4) as u32),
+            0x44 => self.constant_64(from.fixed(8)),
+            // Floating-point numbers. Each step has one result.
+            0x5b..=0x66 | 0x8b..=0xbb => {
+                self.host(height + 1 - check.operand_stack_height() as usize, help::FLOAT | code);
+            }
+            0xfc => match from.number() as u16 {
+                n @ 0..8 => self.host(1, help::FLOAT | 0x100 | n),
+                8 => {
+                    self.constant(from.number());
+                    self.host(4, help::INIT);
+                }
+                9 => {
+                    self.constant(from.number());
+                    self.host(1, help::DROP);
+                }
+                10 => self.units.push(step::COPY),
+                11 => self.units.push(step::FILL),
+                n => return Err(format!("it uses the step 0xfc {n}, which isn't supported")),
+            },
+            _ => return Err(format!("it uses the step {code:#x}, which isn't supported")),
         }
         Ok(())
     }
