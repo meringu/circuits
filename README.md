@@ -28,6 +28,8 @@ cargo run -- verilog hardware/counter.muru   # write it as Verilog
 cargo run --release -- speed hardware/counter.muru   # how many ticks it does in a second
 cargo run --release -- boot program.elf   # start a RISC-V program, such as MuruOS; ctrl-] ends it
 cargo run --release -- boot program.elf --disk home.img --network   # the same with a disk and the network
+cargo run --release -- boot program.elf --screen 8000   # the same with a screen, at http://localhost:8000
+cargo run --release -- draw pictures/plasma.muru --screen 8000   # draw with the graphics processor
 cargo run --release -- start program.wasm   # run a WebAssembly program without an operating system
 cargo run -- size hardware/counter.muru      # operations, wires, bits of state
 cargo test                                   # needs Icarus Verilog (iverilog)
@@ -37,6 +39,9 @@ cargo test                                   # needs Icarus Verilog (iverilog)
 The kernel of an operating system runs on that, and enters WebAssembly programs with one instruction: the processor runs their
 steps itself. 19,968 checks of the official WebAssembly tests in `tests/wasm` pass. [MuruOS](https://muruos.henare.dev) starts
 on it, and its shell and compiler work, with files on a disk and connections to the internet.
+
+The computer has a screen of 640 by 480 pixels, on which MuruOS shows its console, and a graphics processor that does the same
+operations for 8 pixels at a time. What it draws is written in Murulang too: `pictures` has a triangle, waves and spheres.
 
 `boot` and `start` don't simulate that circuit, but use a second version of it in Rust that does whole instructions. MuruOS is
 at its prompt in 0.2 seconds with it, and in about 5 with `--circuit hardware/computer.muru`. `--compare` runs both, and stops

@@ -7,6 +7,8 @@ Hardware written in Murulang, simulated or turned into Verilog. `docs/design.md`
 - `src/run.rs` is the reference: slow, simple, and what every faster way is compared with.
 - `src/quick` is the processor a second time, for speed. A change to `hardware/riscv` or `hardware/computer.muru` needs the same change
   there; `src/both.rs` compares the two.
+- `src/graphics` makes lists for the graphics processor from the files in `pictures`, and is its fast version. A change to
+  `hardware/graphics` needs the same change there; `tests/graphics.rs` compares the two.
 - `prepare` turns WebAssembly modules into the code that the processor runs. MuruOS uses it too, so it has no `std`.
 - To update the Murulang compiler, change the commit in `Cargo.toml` (github.com/meringu/murulang).
 - The docs describe what is there now, and mark what isn't built yet.

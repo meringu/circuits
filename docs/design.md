@@ -10,21 +10,23 @@
 4. `verilog` writes it for other tools.
 5. `run` simulates it one operation at a time, and `wasm` turns it into a WebAssembly module, which `fast` runs with
    Wasmtime. The module works out one side of a choice only when that side is chosen, and choices with the same condition
-   become one `if`. It stops early after a tick in which
-   the output `pause` is 1, so that whoever runs it can act as a device.
+   become one `if`. "And" and "or" with one bit are choices too if the second part takes many operations. It stops early
+   after a tick in which the output `pause` is 1, so that whoever runs it can act as a device.
 
 A memory is a function of the host: `host regs : i32 -> i64 from "memory"` reads in the same tick. An output `regs` with the
 fields `on`, `to` and `value` writes at the end of the tick. A memory has as many words as its addresses have bits for.
 
-A circuit can't divide with `/` or use floating-point numbers. Both need a circuit that takes several ticks.
+A circuit can't divide with `/` or use the floating-point numbers of Murulang. `hardware/graphics/float.muru` does arithmetic
+with them on the bits.
 
 `tests/verilog.rs` gives the same random inputs to the simulator and to Icarus Verilog, for every file in `hardware`, and
 compares all outputs. `tests/fast.rs` does the same with the WebAssembly, and compares what is stored too.
 
 ## The computer
 
-`hardware/computer.muru` has the processor, 256 MB of memory from 0x80000000 and a clock with a timer at 0x02000000. A request
-for any other address goes out on a bus, and the output `pause` stops the simulation until something answers.
+`hardware/computer.muru` has the processor, a graphics processor, a screen, 256 MB of memory from 0x80000000 and a clock with a
+timer at 0x02000000. The memory does one request in each tick: the screen goes first, and the two processors take turns if both
+want something. A request of the processor for any other address goes out on a bus, and the output `pause` stops the simulation until something answers.
 `src/machine.rs` answers for a serial port at 0x10000000, the date at 0x101000, the switch that turns the machine off at
 0x100000, and up to 8 virtio devices from 0x10001000 on. The addresses are those of QEMU's `virt` machine, so that the same program runs on both.
 
@@ -39,7 +41,8 @@ of its size is an error.
 - Without the WebAssembly mode, Yosys and nextpnr needed 10,400 lookup tables for it on an ECP5-85, and estimated 21 MHz. No
   FPGA has been tried. With that mode Yosys counts 82,272 lookup tables and 16,448 small memories, so it no longer fits: the
   cache and the 1024 items of the stack are read in the same tick, which the large memory blocks of an FPGA can't do.
-- The simulator does 15 to 22 million ticks in a second (2026-12-22, one core of ub01, with other work on the machine).
+- The simulator does 13 million ticks in a second while the graphics processor has nothing to do (2026-12-22, one core of ub01,
+  with other work on the machine).
 
 MuruOS starts on it, from `cargo xtask kernel-riscv64` in its repository. With files in memory only, seconds on 2026-12-22,
 at 13 million ticks in a second for the second and third column:
@@ -203,9 +206,109 @@ aren't supported. `return_call_indirect` is a call and a return, so it uses the 
 - The simulator does about 8 million ticks in a second in this mode, and 20 million in the kernel (2026-12-22, with other work
   on the machine).
 
+## The graphics processor
+
+`hardware/graphics/core.muru` does one list of operations for 8 pixels next to each other at the same time, then for the next 8,
+until a rectangle is done. Each of the 8 lanes has 64 registers of 32 bits, for whole numbers or floating-point numbers. A list has
+no branches: an operation chooses between two values, and another writes to memory only if a value isn't 0.
+
+### Pictures in Murulang
+
+`pictures` has some. A picture exports `pixel`, which gets x and y and gives the colour, as `0xRRGGBB`:
+
+```muru
+host value : i32 -> f32 from "job"
+
+export pixel : (i32, i32) -> i32
+pixel(x, y) = (i32(value(2) * 25) << 16) | ((x & 255) << 8) | (y & 255)
+```
+
+`src/graphics/compile.rs` makes the list. What is the same for all pixels goes into a first part, which runs once.
+
+- The host `job` gives the values of the job, by their number. The first is the address of the picture and the second the size of a
+  line in bytes. Colours are written there, 4 bytes for each pixel.
+- The host `memory` reads 4 bytes at an address.
+- `pixel` can give a record with `on` and `colour` instead, where `on` says whether the pixel is drawn. A record with `to` and
+  `value`, and `on` if needed, writes to another address. A tuple of these does several, as in `pictures/triangle.muru`, which
+  also writes the depth.
+- A picture can use `i32`, `f32` and `bool`, but not divide an `i32`. How often a function calls itself can't depend on the pixel
+  or the values of the job.
+
+`circuits draw pictures/plasma.muru --screen 8000` shows one, `--picture FILE.png` writes it to a file, and `circuits list` prints
+the operations.
+
+### Jobs and lists
+
+A job has words of 32 bits: the next job or 0, the list, x, y, the width, the height, and then the values. A list has two words, how
+many units the first part has and how many there are, and then up to 1024 units of 32 bits. Both start at a multiple of 8 bytes.
+
+A unit has the operation in the lower 8 bits, then 6 bits each for the register of the result and for `a`, `b` and `c`.
+`src/graphics/list.rs` has the operations and what each gives. At the start of the first part, register 2 has the address of the values.
+At the start of the second, the registers 0 and 1 have x and y.
+
+Most operations take one tick. Dividing takes 28 and a square root 27. Reading or writing takes at least one request for each 8 bytes
+that the lanes need, and lanes that need the same 8 bytes share one.
+
+Floating-point numbers follow IEEE 754 with 32 bits, rounded to the nearest, with the very small ones too. A result that isn't a
+number always has the bits 0x7fc00000.
+
+### Registers
+
+| address | |
+|---|---|
+| 0x11001000 | the start of the memory that jobs can use |
+| 0x11001008 | its size in bytes |
+| 0x11001010 | writing the address of a job starts it, and ends the one before. 0 only ends it. Reads as 1 while it draws |
+| 0x11001018 | why it stopped: 0 at the end, 1 because a job or a list isn't in its memory, 2 because of the size of a list |
+
+All addresses in a job and in a list count from that start. An operation that reads outside gets 0, and one that writes there does
+nothing. A kernel can therefore run a list of a program with the memory of that program, without looking at the list.
+
+## The screen
+
+`hardware/graphics/screen.muru` sends 640 by 480 pixels, with the signals and pauses of VGA: 800 × 525 ticks for each picture, which is
+60 in a second at 25.2 MHz. It reads each line from memory while the one before goes out.
+
+| address | |
+|---|---|
+| 0x11000000 | the width, and the height from bit 32. 0 if no screen is connected |
+| 0x11000008 | the address of the picture, or 0 for none. It is used from the next picture on |
+| 0x11000010 | how many pictures there were |
+
+A pixel has 4 bytes: blue, green, red, and one that isn't used. Lines follow each other without a gap.
+
+`circuits boot PROGRAM --screen 8000` shows it at http://localhost:8000, and sends what is typed there to the serial port. Only
+the computer that runs the simulator can open that page. `--picture FILE.png` writes what the screen shows at the end to a file.
+With `--circuit`, the simulator collects the pixels that the circuit sends. MuruOS shows its console on the screen.
+
+### The fast versions
+
+`src/graphics/fast.rs` turns a list into WebAssembly with instructions for 4 pixels at a time. `src/quick/graphics.rs` has
+the registers. It draws some lines when a job is started, and more between the steps of the processor. What a group of 8 pixels
+leaves in the registers for the next group isn't the same as in the circuit, so a list must not use it.
+
+- `tests/lane.rs` compares the arithmetic of the circuit with Rust's, over about 4 million cases.
+- `tests/graphics.rs` runs 1500 made-up lists and some of the pictures on the circuit and the fast version, and compares the memory.
+- `tests/screen.rs` checks the signals, and that the computer shows the same picture as a circuit and as the fast version.
+- `tests/verilog.rs` draws two triangles with the Verilog.
+- With `--compare`, a job that the circuit draws is copied to the fast version. MuruOS with a screen was compared from its start over
+  `seq 1 40`: 82 million instructions (2026-12-22).
+
+| 2026-12-22 | operations in the list | fast version, 640 × 480 pixels |
+|---|---|---|
+| `pictures/plasma.muru` | 174 | 8.8 ms |
+| `pictures/spheres.muru` | 442 | 16.7 ms |
+
+The circuit needs 58,497 ticks for 50 × 40 pixels of the first, so a full picture takes about 9 million.
+
+Yosys counts 1,934 lookup tables and 480 small memories for the screen on an ECP5, and 7,389 lookup tables and 4 multipliers for the
+arithmetic of one lane. For 8 lanes that is about 59,000, without the registers and the part that reads memory. An ECP5-85 has
+84,000. No FPGA has been tried.
+
 ## Next
 
-1. **A graphics processor** that runs one list of operations for many pixels at the same time, and a screen.
+1. **How programs reach the graphics processor.** The kernel of MuruOS uses the screen only for its console, and has no call that
+   starts a job or shows a picture of a program.
 
 Each module can have a second version that is only fast, as the computer has: graphics given to the graphics card, for example.
 Tests compare it with the circuit. In a browser, the modules of the fast version could go to the browser's own engine.
