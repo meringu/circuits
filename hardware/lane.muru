@@ -1,0 +1,18 @@
+# One lane of the graphics processor alone: an operation on two numbers. `done` is 1 in the tick in which `result` is right.
+
+import "graphics/float.muru"
+import "graphics/lane.muru" as arithmetic
+
+type State = State(tick : i32, long : float.Long)
+type In = In(op : i32, a : i32, b : i32)
+type Out = Out(done : bool, result : i32)
+
+export start : State
+start = State(0, float.long)
+
+export step : (State, In) -> (State, Out)
+step(s, in) =
+  op = in.op & 63
+  done = not arithmetic.is_long(op) or s.tick >= arithmetic.ticks(op)
+  next = if done then start else State(s.tick + 1 & 31, arithmetic.more(s.long, op, s.tick, in.a, in.b))
+  (next, Out(done, arithmetic.result(s.long, op, in.a, in.b)))

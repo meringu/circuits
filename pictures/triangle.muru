@@ -1,0 +1,39 @@
+# A triangle, with a colour at each corner and a depth. What is nearer than what was drawn before covers it.
+#
+# The values of the job after the first two: the address of the depths, and then x, y, the depth, and red, green and blue from 0 to 255
+# each of three corners.
+
+host value : i32 -> f32 from "job"
+host place : i32 -> i32 from "job"
+host depth : i32 -> f32 from "memory"
+
+type Corner = Corner(x : f32, y : f32, depth : f32, red : f32, green : f32, blue : f32)
+type Colour = Colour(on : bool, colour : i32)
+type Depth = Depth(on : bool, to : i32, value : f32)
+
+corner(n) =
+  at = 3 + n * 6
+  Corner(value(at), value(at + 1), value(at + 2), value(at + 3), value(at + 4), value(at + 5))
+
+export pixel : (i32, i32) -> (Colour, Depth)
+pixel(x, y) =
+  a = corner(0)
+  b = corner(1)
+  c = corner(2)
+  px = f32(x) + 0.5
+  py = f32(y) + 0.5
+  all = side(a, b, c.x, c.y)
+  u = side(b, c, px, py) / all
+  v = side(c, a, px, py) / all
+  near = (u, v, 1 - u - v)
+  z = mix(near, a.depth, b.depth, c.depth)
+  at = place(2) + (y * place(1)) + x * 4
+  on = u >= 0 and v >= 0 and u + v <= 1 and z < depth(at)
+  colour = (i32(mix(near, a.red, b.red, c.red)) << 16) | (i32(mix(near, a.green, b.green, c.green)) << 8) | i32(mix(near, a.blue, b.blue, c.blue))
+  (Colour(on, colour), Depth(on, at, z))
+
+# A value between those at the corners
+mix((u, v, w), a, b, c) = a * u + b * v + c * w
+
+# More than 0 if the point is to the right of the way from a to b, seen from above
+side(a, b, x, y) = (b.x - a.x) * (y - a.y) - (b.y - a.y) * (x - a.x)

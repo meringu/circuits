@@ -1,0 +1,63 @@
+# The screen: 640 by 480 pixels, each 4 bytes in memory: blue, green, red, and one that isn't used. One pixel goes out in each
+# tick, with the signals and the pauses of VGA, so a picture takes 800 * 525 ticks. That is 60 in a second at 25.2 MHz.
+#
+# While a line goes out, the next one is read from memory, which takes 320 requests.
+
+import "core.muru"
+
+# `x` and `y` are where the picture is now, and from 640 and 480 on in the pause after a line and after the picture. `from` is the
+# address of this picture, or 0 for none, and `then` that of the next one. `line` is the address of the line that is read, and `have`
+# how many times 8 bytes of it are there.
+type State = State(x : i32, y : i32, from : i64, then_from : i64, line : i64, have : i32, pictures : i64)
+
+# `across` and `down` are 0 for the time that tells the screen to start a new line or a new picture. `on` is 1 while there are pixels.
+type Signal = Signal(red : i32, green : i32, blue : i32, across : bool, down : bool, on : bool)
+type Out = Out(signal : Signal, pixels : core.Keep)
+
+host pixels : i32 -> i64 from "memory"
+
+width = 640
+height = 480
+words = 320
+
+export begin : State
+begin = State(0, 0, 0, 0, 0, 320, 0)
+
+# The registers for the kernel: the size, the address of the picture, and how many pictures there were. An address that is written
+# is used from the next picture on. When the number of pictures changes, the picture before isn't read any more.
+
+export tell : (State, bool, i32) -> i64
+tell(s, plugged, 0) = if plugged then i64(width) | (i64(height) << 32) else 0
+tell(s, _, 8) = s.then_from
+tell(s, _, 16) = s.pictures
+tell(_, _, _) = 0
+
+export set : (State, i32, i64) -> State
+set(s, 8, v) = State(then_from = v & 0xfffffff8, ..s)
+set(s, _, _) = s
+
+export ask : State -> core.Ask
+ask(s) = core.Ask(s.have < words, false, s.line + i64(s.have * 8), 0, 0)
+
+# Two lines have a place: the one that goes out, and the one that is read.
+place(y, n) = ((y & 1) << 9) | n
+
+export step : (State, core.Answer) -> (State, Out)
+step(s, answer) =
+  read = s.have < words and answer.ready
+  on = s.x < width and s.y < height and s.from != 0
+  both = pixels(place(s.y, (s.x >>> 1) & 511))
+  pixel = if not on then 0 else i32(if s.x & 1 == 0 then both else both >>> 32)
+  signal = Signal((pixel >>> 16) & 255, (pixel >>> 8) & 255, pixel & 255,
+    s.x < 656 or s.x >= 752, s.y < 490 or s.y >= 492, on)
+  counted = State(have = if read then (s.have + 1) & 511 else s.have, ..s)
+  next = if s.x < 799 then State(x = (s.x + 1) & 1023, ..counted) else ended(s)
+  (next, Out(signal, core.Keep(read, place(s.y + 1, s.have & 511), answer.data)))
+
+# The last line of the pause is when the first line of the next picture is read.
+ended(s) =
+  y = if s.y == 524 then 0 else (s.y + 1) & 1023
+  if y == 524 then State(x = 0, y = y, from = s.then_from, line = s.then_from, have = if s.then_from == 0 then words else 0, pictures = s.pictures + 1, ..s)
+  else
+    more = s.from != 0 and (y == 0 or y < height - 1)
+    State(x = 0, y = y, line = (s.line + 2560) & 0xffffffff, have = if more then 0 else words, ..s)

@@ -109,8 +109,8 @@ impl Circuit {
 
 /// What does the instructions: the circuit, or the same written to be fast
 enum Processor {
-    Circuit(Circuit),
-    Quick(Quick),
+    Circuit(Box<Circuit>),
+    Quick(Box<Quick>),
     Both(Box<Both>),
 }
 
@@ -138,17 +138,17 @@ pub struct Machine {
 impl Machine {
     /// Simulates the circuit.
     pub fn new(net: &Net) -> Result<Machine, String> {
-        Ok(Machine::with(Processor::Circuit(Circuit::new(net)?)))
+        Ok(Machine::with(Processor::Circuit(Box::new(Circuit::new(net)?))))
     }
 
     /// Does the same as the circuit, but faster.
     pub fn quick(clock: Clock) -> Machine {
-        Machine::with(Processor::Quick(Quick::new(clock, HOT)))
+        Machine::with(Processor::Quick(Box::new(Quick::new(clock, HOT))))
     }
 
     /// The same, but everything that a program does gets code of its own the first time, to test that.
     pub fn eager() -> Machine {
-        Machine::with(Processor::Quick(Quick::new(Clock::Instructions, 1)))
+        Machine::with(Processor::Quick(Box::new(Quick::new(Clock::Instructions, 1))))
     }
 
     /// Simulates the circuit, and compares the other with it after every instruction.

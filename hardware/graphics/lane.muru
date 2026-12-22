@@ -1,0 +1,68 @@
+# What one lane of the graphics processor does with its registers in an operation. `long` is for the operations that take several
+# ticks.
+
+import "float.muru"
+
+export is_long : i32 -> bool
+is_long(op) = op == 47 or op == 48
+
+export ticks : i32 -> i32
+ticks(47) = float.divides
+ticks(_) = float.roots
+
+export more : (float.Long, i32, i32, i32, i32) -> float.Long
+more(l, op, tick, a, b) = if op == 47 then float.divide_more(l, tick, a, b) else float.root_more(l, tick, a)
+
+export result : (float.Long, i32, i32, i32) -> i32
+result(l, op, a, b) = if op < 32 then plain(op, a, b) else fraction(l, op, a, b)
+
+plain(op, a, b) =
+  match op
+    8 -> a + b
+    9 -> a - b
+    10 -> a * b
+    11 -> a & b
+    12 -> a | b
+    13 -> a ^ b
+    14 -> a << b
+    15 -> a >> b
+    16 -> a >>> b
+    17 -> bit(a == b)
+    18 -> bit(a != b)
+    19 -> bit(a < b)
+    20 -> bit(below(a, b))
+    21 -> bit(a <= b)
+    22 -> bit(not below(b, a))
+    23 -> leading_zeros(a)
+    24 -> trailing_zeros(a)
+    25 -> popcount(a)
+    26 -> bit(a == 0)
+    _ -> 0
+
+bit(b) = if b then 1 else 0
+below(a, b) = (a ^ 0x80000000) < (b ^ 0x80000000)
+
+fraction(l, op, a, b) =
+  match op
+    35 -> float.least(a, b)
+    36 -> float.most(a, b)
+    37 -> bit(float.equal(a, b))
+    38 -> bit(not float.equal(a, b))
+    39 -> bit(float.below(a, b))
+    40 -> bit(float.below(a, b) or float.equal(a, b))
+    45 -> float.to_int(a)
+    _ ->
+      (known, is, loose) = rounded(l, op, a, b)
+      if known then is else float.close(loose)
+
+# All of these share one part that rounds.
+rounded(l, op, a, b) =
+  match op
+    32 -> float.add(a, b)
+    33 -> float.add(a, if float.is_nan(b) then b else b ^ 0x80000000)
+    34 -> float.multiply(a, b)
+    41 | 42 | 43 | 44 -> float.whole(op - 41, a)
+    46 -> float.from_int(a)
+    47 -> float.divided(l, a, b)
+    48 -> float.root(l, a)
+    _ -> (true, 0, float.Loose(false, 0, 0))

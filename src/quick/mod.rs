@@ -6,6 +6,7 @@
 
 mod engine;
 mod flow;
+pub mod graphics;
 mod hot;
 mod kernel;
 mod riscv;
@@ -14,6 +15,7 @@ mod steps;
 
 use crate::machine::{RAM, RAM_SIZE, Request};
 use engine::{Engine, Ran};
+use graphics::{Graphics, Screen};
 use riscv::{Instruction, What, decode};
 use std::time::Instant;
 
@@ -135,6 +137,8 @@ pub struct Quick {
     wrote_done: bool,
     /// Instructions taken apart, each at a place that depends on its address
     known: Vec<(u64, Instruction)>,
+    graphics: Graphics,
+    pub screen: Screen,
 }
 
 fn get(ram: &[u8], at: u64, size: u8) -> u64 {
@@ -178,6 +182,8 @@ impl Quick {
             look: false,
             wrote_done: false,
             known: vec![nothing; KNOWN],
+            graphics: Graphics::default(),
+            screen: Screen::default(),
         }
     }
 

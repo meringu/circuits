@@ -1,0 +1,15 @@
+# The screen alone, with the memory and the kernel on the outside.
+
+import "graphics/core.muru"
+import "graphics/screen.muru" as module
+
+type In = In(answer : core.Answer, change : bool, picture : i64)
+type Out = Out(out : module.Out, ask : core.Ask, count : i64)
+
+export start : module.State
+start = module.begin
+
+export step : (module.State, In) -> (module.State, Out)
+step(s, in) =
+  (next, out) = module.step(s, in.answer)
+  (if in.change then module.set(next, 8, in.picture) else next, Out(out, module.ask(s), module.tell(s, true, 16)))

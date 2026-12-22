@@ -2,6 +2,7 @@
 
 use super::hot::{Form, Part, Target, Units, part, said};
 use super::{INDIRECT, INDIRECT_ITEMS, JUMP_ITEMS, JUMPS, RAM_AT, SLOT_ITEMS, SLOTS, Shared};
+use crate::graphics::{compile::List, fast};
 use crate::machine::{RAM, RAM_SIZE};
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -133,12 +134,20 @@ pub struct Engine {
     hot: u32,
     /// Nothing if each part has to be there at once, so that everything happens again in the same way
     workers: Option<Workers>,
+    /// The lists of the graphics processor, and what does them
+    lists: HashMap<List, usize>,
+    pictures: Vec<TypedFunc<fast::Parameters, ()>>,
 }
+
+/// So many lists are kept.
+const LISTS: usize = 1000;
 
 impl Engine {
     pub fn new(hot: u32, threads: bool) -> Engine {
         let mut config = Config::new();
         config.max_wasm_stack(STACK);
+        // The circuit has only one NaN.
+        config.cranelift_nan_canonicalization(true);
         // Nobody looks at where in a module an error was, and leaving that out saves time.
         config.generate_address_map(false).native_unwind_info(false).wasm_backtrace_max_frames(None);
         let engine = wasmtime::Engine::new(&config).expect("these settings are possible");
@@ -168,7 +177,33 @@ impl Engine {
             hot,
             workers: threads.then(|| Workers::new(&engine)),
             engine,
+            lists: HashMap::new(),
+            pictures: vec![],
         }
+    }
+
+    /// The number of the module for a list
+    pub fn picture(&mut self, list: List) -> usize {
+        if let Some(n) = self.lists.get(&list) {
+            return *n;
+        }
+        if self.pictures.len() == LISTS {
+            (self.lists, self.pictures) = (HashMap::new(), vec![]);
+        }
+        let made = Module::new(&self.engine, fast::wasm(&list)).and_then(|module| {
+            let instance = Instance::new(&mut self.store, &module, &[self.memory.into()])?;
+            instance.get_typed_func(&mut self.store, "draw")
+        });
+        self.pictures.push(made.unwrap_or_else(|e| panic!("every list has a module: {e:?}")));
+        self.lists.insert(list, self.pictures.len() - 1);
+        self.pictures.len() - 1
+    }
+
+    /// Lets a module draw. The first parameter counts from the memory of the computer.
+    pub fn draw(&mut self, module: usize, (shift, p, q, r, s, t, u, v, w): fast::Parameters) {
+        let shift = shift.wrapping_add(RAM_AT as i32);
+        let drawn = self.pictures[module].call(&mut self.store, (shift, p, q, r, s, t, u, v, w));
+        drawn.unwrap_or_else(|e| panic!("a list can't fail: {e:?}"));
     }
 
     // SAFETY, for all four: the memory has its largest size from the start, so `base` stays right as long as `store`

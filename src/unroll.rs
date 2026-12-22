@@ -21,8 +21,17 @@ struct Lists {
     top: i64,
 }
 
+/// What the result is for
+#[derive(Clone, Copy, PartialEq)]
+enum Use {
+    Circuit,
+    /// A list for the graphics processor, which has numbers of 32 bits, with a fraction too
+    Pixels,
+}
+
 struct Build<'a> {
     funcs: &'a [Func],
+    what: Use,
     net: Net,
     lists: Lists,
     depth: usize,
@@ -49,12 +58,7 @@ pub fn circuit(name: &str, parts: &Parts) -> Result<Net, String> {
     }
     let outputs = results(step, state)?;
 
-    let data = parts.data.iter().enumerate().map(|(i, b)| (parts.data_start as i64 + i as i64, *b)).collect();
-    let top = (parts.data_start as i64 + parts.data.len() as i64 + 15) & !15;
-    let lists = Lists { cells: Rc::default(), bytes: Rc::new(data), top };
-    let net = Net { name: name.into(), ..Net::default() };
-    let mut b = Build { funcs: &parts.funcs, net, lists, depth: 0, calls: 0 };
-
+    let mut b = Build::new(name, parts, Use::Circuit);
     let begin = b.call(start.func, vec![])?;
     let mut args = Vec::new();
     for (i, (port, value)) in state.iter().zip(&begin).enumerate() {
@@ -84,6 +88,28 @@ pub fn circuit(name: &str, parts: &Parts) -> Result<Net, String> {
     writes(&mut net)?;
     net.sweep();
     Ok(net)
+}
+
+/// What `pixel` does, as one list. Its inputs are x and y, and its outputs what it gives. The memory `job` has the
+/// values of the job, and the others are all the memory of the computer, with addresses in bytes.
+pub fn pixels(name: &str, parts: &Parts) -> Result<Net, String> {
+    let pixel = parts.exports.iter().find(|e| e.name == "pixel");
+    let pixel = pixel.ok_or("a picture needs `pixel`, which gives the colour at x and y")?;
+    let places: Vec<&Port> = pixel.params.iter().flatten().collect();
+    if places.iter().map(|p| p.ty).ne([ValTy::I32, ValTy::I32]) {
+        return Err("`pixel` has to have two parameters, x and y, which are `i32`".into());
+    }
+    let mut b = Build::new(name, parts, Use::Pixels);
+    let mut args = Vec::new();
+    for (i, name) in ["x", "y"].into_iter().enumerate() {
+        b.net.inputs.push(Input { name: name.into(), width: 32 });
+        args.push(b.net.push(Op::Input(i as u32), ValTy::I32));
+    }
+    let out = b.call(pixel.func, args)?;
+    let outputs = pixel.result.iter().zip(out);
+    b.net.outputs = outputs.map(|(p, from)| Output { name: p.name.clone(), width: 32, from }).collect();
+    b.net.sweep();
+    Ok(b.net)
 }
 
 fn width(port: &Port) -> u32 {
@@ -118,11 +144,15 @@ fn results(step: &Export, state: &[Port]) -> Result<Vec<(String, u32)>, String> 
     Ok(names)
 }
 
-/// A memory `regs` is written by the outputs `regs.on`, `regs.to` and `regs.value`.
+/// A memory `regs` is written by the outputs `regs.on`, `regs.to` and `regs.value`, which can be a part of another record.
 fn writes(net: &mut Net) -> Result<(), String> {
     for m in 0..net.memories.len() {
         let name = net.memories[m].name.clone();
-        let find = |part: &str| net.outputs.iter().find(|o| o.name == format!("{name}.{part}")).map(|o| o.from);
+        let is = |o: &Output, part: &str| {
+            let rest = o.name.strip_suffix(part).and_then(|n| n.strip_suffix('.')).and_then(|n| n.strip_suffix(&name));
+            rest.is_some_and(|r| r.is_empty() || r.ends_with('.'))
+        };
+        let find = |part: &str| net.outputs.iter().find(|o| is(o, part)).map(|o| o.from);
         let write = match (find("on"), find("to"), find("value")) {
             (Some(on), Some(to), Some(value)) => Write { on, to, value },
             (None, None, None) => continue,
@@ -132,14 +162,22 @@ fn writes(net: &mut Net) -> Result<(), String> {
             return Err(format!("`{name}.value` has to have the type that `{name}` gives"));
         }
         net.memories[m].write = Some(write);
-        net.outputs.retain(|o| !["on", "to", "value"].iter().any(|p| o.name == format!("{name}.{p}")));
+        net.outputs.retain(|o| !["on", "to", "value"].iter().any(|p| is(o, p)));
     }
     Ok(())
 }
 
 impl Build<'_> {
+    fn new<'a>(name: &str, parts: &'a Parts, what: Use) -> Build<'a> {
+        let data = parts.data.iter().enumerate().map(|(i, b)| (parts.data_start as i64 + i as i64, *b)).collect();
+        let top = (parts.data_start as i64 + parts.data.len() as i64 + 15) & !15;
+        let lists = Lists { cells: Rc::default(), bytes: Rc::new(data), top };
+        let net = Net { name: name.into(), ..Net::default() };
+        Build { funcs: &parts.funcs, what, net, lists, depth: 0, calls: 0 }
+    }
+
     fn known(&self, id: Id, what: &str) -> Result<i64, String> {
-        let v = self.net.constant(id).ok_or_else(|| format!("{what} can't depend on the state or the inputs"))?;
+        let v = self.net.constant(id).ok_or_else(|| format!("{what} has to be known while compiling"))?;
         Ok(v as u32 as i32 as i64)
     }
 
@@ -148,17 +186,21 @@ impl Build<'_> {
         self.calls += 1;
         if self.depth == MAX_DEPTH || self.calls > MAX_CALLS {
             return Err(format!(
-                "`{}` calls itself too often. In a circuit, what ends the repeating can't depend on the state or the inputs",
-                f.name
+                "`{}` calls itself too often. What ends the repeating can't depend on {}",
+                f.name,
+                if self.what == Use::Pixels { "the pixel or the values of the job" } else { "the state or the inputs" }
             ));
         }
         let e = match &f.body {
             Body::Ir(e) => e,
-            Body::Host { module, field, pure: true } if module == "memory" => {
+            Body::Host { module, field, pure: true }
+                if module == "memory" || (module == "job" && self.what == Use::Pixels) =>
+            {
+                let field = if module == "job" { module } else { field };
                 let ([at], [item]) = (&args[..], &f.results[..]) else {
                     return Err(format!("the memory `{field}` has to take one address and give one number"));
                 };
-                let m = self.net.memories.iter().position(|m| m.name == *field).unwrap_or_else(|| {
+                let m = self.net.memories.iter().position(|m| m.name == *field && m.item == *item).unwrap_or_else(|| {
                     self.net.memories.push(Memory { name: field.clone(), item: *item, write: None });
                     self.net.memories.len() - 1
                 });
@@ -247,11 +289,21 @@ impl Build<'_> {
         Ok(out)
     }
 
-    fn check(code: u16) -> Result<(), String> {
+    fn check(&self, code: u16) -> Result<(), String> {
+        let name = value::name(code);
+        if self.what == Use::Pixels {
+            if crate::graphics::compile::known(code) {
+                return Ok(());
+            }
+            return Err(if name.starts_with("div") || name.starts_with("rem") {
+                "a picture can't divide whole numbers: use shifts, or `f32`".into()
+            } else {
+                format!("a picture can only use `i32`, `f32` and `bool`, and not `{}`", murulang::wasm::op::info(code).name)
+            });
+        }
         if value::known(code) {
             return Ok(());
         }
-        let name = value::name(code);
         Err(if name.starts_with("div") || name.starts_with("rem") {
             "a circuit can't divide in one tick: use shifts, or a divider that takes several ticks".into()
         } else {
@@ -263,15 +315,17 @@ impl Build<'_> {
         Ok(vec![match e {
             E::Const(Const::I32(n)) => self.net.fixed(*n as u32 as u64, ValTy::I32),
             E::Const(Const::I64(n)) => self.net.fixed(*n as u64, ValTy::I64),
+            E::Const(Const::F32(n)) if self.what == Use::Pixels => self.net.fixed(*n as u64, ValTy::F32),
+            E::Const(_) if self.what == Use::Pixels => return Err("a picture can't use `f64`: use `f32`".into()),
             E::Const(_) => return Err("a circuit can't work with floating-point numbers".into()),
             E::Local(l) => locals[*l],
             E::Op1(o, a) => {
-                Self::check(*o)?;
+                self.check(*o)?;
                 let a = self.one(a, locals)?;
                 self.net.work(*o, a, None)
             }
             E::Op2(o, a, b) => {
-                Self::check(*o)?;
+                self.check(*o)?;
                 let a = self.one(a, locals)?;
                 let b = self.one(b, locals)?;
                 self.net.work(*o, a, Some(b))

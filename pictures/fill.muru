@@ -1,0 +1,6 @@
+# One colour, which is the third value of the job.
+
+host value : i32 -> i32 from "job"
+
+export pixel : (i32, i32) -> i32
+pixel(_, _) = value(2)

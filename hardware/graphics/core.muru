@@ -1,0 +1,231 @@
+# The graphics processor. It does one list of operations for 8 pixels next to each other at the same time, then for the next 8,
+# until a rectangle is done. Each of the 8 lanes has 64 registers of 32 bits.
+#
+# A job says which rectangle and which list, and where the next job is. All addresses in it and in the list count from `from`,
+# and nothing at `size` or above can be read or written, so a job can only reach the memory that the kernel chose for it.
+#
+#   job     0 the next job, or 0   4 the list   8 x   12 y   16 width   20 height   24 values that the list can load
+#   list    0 how many units the first part has   4 how many units there are   8 the units
+#
+# The first part of the list runs once for each job, and starts with the address of the values in register 2. The second
+# part runs for each 8 pixels, and starts with x and y in the registers 0 and 1.
+#
+# `ask` says what it wants from memory, which depends only on its state, and `step` gets the answer.
+
+import "float.muru"
+import "lane.muru" as arithmetic
+
+# `phase` is 0 if there is nothing to do, 1 to 3 while it reads a job, the start of a list and its units, 4 in the first part
+# of the list and 5 in the second. `set` counts the registers that are still to be set before that. `left` has a bit for each lane
+# that still waits for memory, once `fresh` is false.
+type State = State(
+  phase : i32, error : i32, from : i64, size : i64, job : i32, next : i32, place : i32, known : bool,
+  x : i32, y : i32, width : i32, height : i32, once : i32, count : i32,
+  column : i32, row : i32, set : i32, pc : i32, fresh : bool, left : i32, tick : i32, long : Eight(float.Long))
+
+type Eight(t) = Eight(t, t, t, t, t, t, t, t)
+
+type Ask = Ask(on : bool, write : bool, address : i64, data : i64, mask : i32)
+type Answer = Answer(ready : bool, data : i64)
+type Put = Put(on : bool, to : i32, value : i32)
+type Keep = Keep(on : bool, to : i32, value : i64)
+type Out = Out(lane0 : Put, lane1 : Put, lane2 : Put, lane3 : Put, lane4 : Put, lane5 : Put, lane6 : Put, lane7 : Put, list : Keep)
+
+host lane0 : i32 -> i32 from "memory"
+host lane1 : i32 -> i32 from "memory"
+host lane2 : i32 -> i32 from "memory"
+host lane3 : i32 -> i32 from "memory"
+host lane4 : i32 -> i32 from "memory"
+host lane5 : i32 -> i32 from "memory"
+host lane6 : i32 -> i32 from "memory"
+host lane7 : i32 -> i32 from "memory"
+host list : i32 -> i64 from "memory"
+
+# How many units a list can have
+most = 1024
+
+export begin : State
+begin = State(0, 0, 0, 0, 0, 0, 0, false, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, true, 0, 0, each(numbers, _ => float.long))
+
+each : (Eight(a), a -> b) -> Eight(b)
+each(Eight(a, b, c, d, e, f, g, h), act) = Eight(act(a), act(b), act(c), act(d), act(e), act(f), act(g), act(h))
+
+both : (Eight(a), Eight(b), (a, b) -> c) -> Eight(c)
+both(Eight(a, b, c, d, e, f, g, h), Eight(i, j, k, l, m, n, o, p), act) =
+  Eight(act(a, i), act(b, j), act(c, k), act(d, l), act(e, m), act(f, n), act(g, o), act(h, p))
+
+# From the first lane to the last
+fold : (Eight(a), b, (b, a) -> b) -> b
+fold(Eight(a, b, c, d, e, f, g, h), start, act) =
+  act(act(act(act(act(act(act(act(start, a), b), c), d), e), f), g), h)
+
+numbers : Eight(i32)
+numbers = Eight(0, 1, 2, 3, 4, 5, 6, 7)
+
+registers : i32 -> Eight(i32)
+registers(n) = Eight(lane0(n), lane1(n), lane2(n), lane3(n), lane4(n), lane5(n), lane6(n), lane7(n))
+
+zeros(n) = i64(n) & 0xffffffff
+
+# Whether `n` bytes at `at` can be used
+inside(s, at, n) = zeros(at) + n <= s.size
+
+# The registers for the kernel
+
+export busy : State -> bool
+busy(s) = s.phase != 0
+
+export tell : (State, i32) -> i64
+tell(s, 0) = s.from
+tell(s, 8) = s.size
+tell(s, 16) = if s.phase == 0 then 0 else 1
+tell(s, 24) = i64(s.error)
+tell(_, _) = 0
+
+# A job starts when its address is written, and the one before it ends there. 0 only ends it.
+export set : (State, i32, i64) -> State
+set(s, 0, v) = State(from = v & 0xffffffff, ..s)
+set(s, 8, v) = State(size = v & 0xffffffff, ..s)
+set(s, 16, v) =
+  job = i32(v) & -8
+  State(phase = if job == 0 then 0 else 1, job = job, pc = 0, error = 0, known = false, ..s)
+set(s, _, _) = s
+
+# The operation
+
+type Unit = Unit(op : i32, to : i32, a : i32, b : i32, c : i32, next : i32)
+
+unit_at(pc) = i32(list((pc >>> 1) & 511) >>> i64((pc & 1) * 32))
+
+look(s) =
+  u = unit_at(s.pc)
+  Unit(u & 63, (u >>> 8) & 63, (u >>> 14) & 63, (u >>> 20) & 63, (u >>> 26) & 63, unit_at(s.pc + 1))
+
+ended(s, pc) = pc >= (if s.phase == 4 then s.once else s.count)
+works(s) = s.phase > 3 and s.set == 0 and not ended(s, s.pc)
+uses_memory(op) = op == 2 or op == 3 or op == 4
+
+# What the lanes want from memory. `word` is the address that the first of them needs, and `now` says which lanes that is for.
+type Want = Want(places : Eight(i32), left : i32, word : i32, now : Eight(bool), fits : Eight(bool))
+
+want(s, u) =
+  far = if u.op == 2 then ((u.c << 6) | u.b) << 2 else 0
+  places = each(registers(u.a), a => (a + far) & -4)
+  asked = each(registers(u.c), c => u.op != 3 or c != 0)
+  fits = both(both(places, asked, (at, wanted) => wanted and inside(s, at, 4)), numbers, (good, n) => good and (s.phase == 4 or s.column + n < s.width))
+  all = fold(both(fits, numbers, (good, n) => if good then 1 << n else 0), 0, (a, b) => a | b)
+  left = if s.fresh then all else s.left
+  waits = each(numbers, n => (left >>> n) & 1 == 1)
+  # Backwards, so that the first lane wins
+  Eight(a, b, c, d, e, f, g, h) = both(waits, places, (wait, at) => (wait, at))
+  (_, first) = fold(Eight(h, g, f, e, d, c, b, a), (true, 0), ((_, last), (wait, at)) => (true, if wait then at else last))
+  word = first & -8
+  Want(places, left, word, both(waits, places, (wait, at) => wait and at & -8 == word), fits)
+
+quiet = Ask(false, false, 0, 0, 0)
+
+# The words of a job and of a list come one after another.
+reading(s) = (match s.phase
+  1 -> s.job + s.pc * 8
+  2 -> s.place
+  _ -> s.place + 8 + s.pc * 4)
+
+export ask : State -> Ask
+ask(s) =
+  if s.phase == 0 then quiet
+  else if s.phase < 4 then Ask(inside(s, reading(s), 8), false, s.from + zeros(reading(s)), 0, 0)
+  else if works(s) then
+    u = look(s)
+    if uses_memory(u.op) then
+      w = want(s, u)
+      (data, mask) = fold(both(both(w.now, w.places, (now, at) => (now, at)), registers(u.b), ((now, at), b) => (now, at, b)), (0, 0), stored)
+      Ask(w.left != 0, u.op != 2, s.from + zeros(w.word), data, mask)
+    else quiet
+  else quiet
+
+# If two lanes write to the same address, the later one wins.
+stored((data, mask), (now, at, value)) =
+  if not now then (data, mask)
+  else if at & 4 == 0 then ((data & 0xffffffff00000000) | zeros(value), mask | 0x0f)
+  else ((data & 0xffffffff) | (i64(value) << 32), mask | 0xf0)
+
+nothing = puts(each(numbers, _ => Put(false, 0, 0)), Keep(false, 0, 0))
+puts(Eight(a, b, c, d, e, f, g, h), kept) = Out(a, b, c, d, e, f, g, h, kept)
+give(to, values) = puts(each(values, v => Put(true, to, v)), Keep(false, 0, 0))
+
+export step : (State, Answer) -> (State, Out)
+step(s, answer) =
+  if s.phase == 0 then (s, nothing)
+  else if s.phase < 4 then
+    if not inside(s, reading(s), 8) then (fails(s, 1), nothing)
+    else if answer.ready then (read(s, i32(answer.data), i32(answer.data >>> 32)), puts(each(numbers, _ => Put(false, 0, 0)), Keep(s.phase == 3, (s.pc >>> 1) & 511, answer.data)))
+    else (s, nothing)
+  else if s.set != 0 then
+    values = (match s.phase * 4 + s.set
+      17 -> each(numbers, _ => s.job + 24)
+      22 -> each(numbers, n => s.x + s.column + n)
+      _ -> each(numbers, _ => s.y + s.row))
+    (State(set = (s.set - 1) & 3, ..s), give(if s.phase == 4 then 2 else (2 - s.set) & 1, values))
+  else if ended(s, s.pc) then (turn(s), nothing)
+  else work(s, look(s), answer)
+
+fails(s, why) = State(phase = 0, error = why, ..s)
+
+# Takes in a word of a job or a list.
+read(s, low, high) =
+  match s.phase * 4 + s.pc
+    4 -> State(next = low & -8, place = high & -8, pc = 1, ..s)
+    5 -> State(x = low, y = high, pc = 2, ..s)
+    6 ->
+      job = State(width = low & 0xffff, height = high & 0xffff, pc = 0, ..s)
+      if job.width == 0 or job.height == 0 then finish(job)
+      else if s.known then first(job)
+      else State(phase = 2, ..job)
+    8 ->
+      if low < 0 or low >= high or high > most then fails(s, 2)
+      else State(phase = 3, once = low & 0x7ff, count = high & 0x7ff, ..s)
+    _ -> if s.pc + 2 >= s.count then first(State(known = true, ..s)) else State(pc = (s.pc + 2) & 0x7ff, ..s)
+
+first(s) = State(phase = 4, set = 1, pc = 0, column = 0, row = 0, fresh = true, tick = 0, ..s)
+
+finish(s) =
+  if s.next == 0 then State(phase = 0, ..s)
+  else State(phase = 1, job = s.next, pc = 0, ..s)
+
+# After the last operation: the next 8 pixels, the next line, or the next job
+turn(s) =
+  start = State(phase = 5, set = 2, pc = s.once, ..s)
+  if s.phase == 4 then start
+  else if s.column + 8 < s.width then State(column = (s.column + 8) & 0xffff, ..start)
+  else if s.row + 1 < s.height then State(column = 0, row = (s.row + 1) & 0xffff, ..start)
+  else finish(s)
+
+done(s, u) =
+  pc = (s.pc + (if u.op == 1 then 2 else 1)) & 0x7ff
+  on = State(pc = pc, fresh = true, tick = 0, ..s)
+  if ended(s, pc) then turn(on) else on
+
+work(s, u, answer) =
+  if uses_memory(u.op) then
+    w = want(s, u)
+    left = if answer.ready then w.left & (fold(both(w.now, numbers, (now, n) => if now then 1 << n else 0), 0, (a, b) => a | b) ^ -1) else w.left
+    next = if w.left == 0 or left == 0 then done(s, u) else State(fresh = false, left = left, ..s)
+    (next, if u.op == 2 then loads(s, u, w, answer) else nothing)
+  else if arithmetic.is_long(u.op) and s.tick < arithmetic.ticks(u.op) then
+    long = both(both(registers(u.a), registers(u.b), (a, b) => (a, b)), s.long, ((a, b), l) => arithmetic.more(if s.tick == 0 then float.long else l, u.op, s.tick, a, b))
+    (State(tick = (s.tick + 1) & 31, long = long, ..s), nothing)
+  else (done(s, u), give(u.to, results(s, u)))
+
+results(s, u) =
+  match u.op
+    1 -> each(numbers, _ => u.next)
+    5 -> both(both(registers(u.a), registers(u.b), (a, b) => (a, b)), registers(u.c), ((a, b), c) => if c != 0 then a else b)
+    _ -> both(both(registers(u.a), registers(u.b), (a, b) => (a, b)), s.long, ((a, b), l) => arithmetic.result(l, u.op, a, b))
+
+# A lane without a place in memory gets 0 in the first tick. After that its address can be gone, if it was in the same register.
+loads(s, u, w, answer) =
+  low = i32(answer.data)
+  high = i32(answer.data >>> 32)
+  lanes = both(both(w.now, w.places, (now, at) => (now, at)), w.fits, ((now, at), good) =>
+    Put((now and answer.ready) or (s.fresh and not good), u.to, if not now then 0 else if at & 4 == 0 then low else high))
+  puts(lanes, Keep(false, 0, 0))

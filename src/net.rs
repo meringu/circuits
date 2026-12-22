@@ -111,6 +111,10 @@ impl Net {
             return self.fixed(value::work(code, x, kb.flatten().unwrap_or(0)), info.result);
         }
         let Some(b) = b else { return self.push(Op::One(code, a), info.result) };
+        if info.operand == ValTy::F32 {
+            // `x + 0` isn't always `x`.
+            return self.push(Op::Two(code, a, b), info.result);
+        }
         let all = mask(bits(info.operand));
         match (value::name(code), ka, kb.flatten()) {
             ("add" | "or" | "xor", Some(0), _) => return b,

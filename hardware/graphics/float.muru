@@ -1,0 +1,182 @@
+# Numbers with a fraction, in the 32 bits that IEEE 754 gives them. Results are rounded to the nearest number, and of two that
+# are as near to the even one. Very small numbers (subnormal ones) are kept. Every NaN that comes out is 0x7fc00000.
+
+# `digits` times two to the power of `power`. The lowest bit of `digits` is also 1 if something below it was left out.
+type Loose = Loose(minus : bool, power : i32, digits : i64)
+
+export nan : i32
+nan = 0x7fc00000
+
+infinity(minus) = if minus then 0xff800000 else 0x7f800000
+
+size(n) = n & 0x7fffffff
+export is_nan : i32 -> bool
+is_nan(n) = size(n) > 0x7f800000
+export is_infinite : i32 -> bool
+is_infinite(n) = size(n) == 0x7f800000
+is_zero(n) = size(n) == 0
+
+export open : i32 -> Loose
+open(n) =
+  e = (n >>> 23) & 255
+  f = n & 0x7fffff
+  Loose(n < 0, (if e == 0 then 1 else e) - 150, i64(if e == 0 then f else f | 0x800000))
+
+# The same number with 24 digits, unless it is 0
+full(n) =
+  by = leading_zeros(n.digits) - 40
+  Loose(n.minus, n.power - i32(by), n.digits << by)
+
+# Shifts to the right, and keeps in mind whether that loses anything.
+right(n, by) =
+  if by > 63 then (if n == 0 then 0 else 1)
+  else
+    kept = n >>> i64(by)
+    if kept << i64(by) == n then kept else kept | 1
+
+export close : Loose -> i32
+close(n) =
+  zeros = leading_zeros(n.digits)
+  e = n.power - i32(zeros) + 190
+  all = n.digits << zeros
+  placed = if e > 0 then all else right(all, 1 - e)
+  rest = placed & 0xffffffffff
+  half = 0x8000000000
+  kept = i32(placed >>> 40)
+  up = rest > half or (rest == half and kept & 1 == 1)
+  bits = ((if e > 0 then e - 1 else 0) << 23) + kept + (if up then 1 else 0)
+  plus = if n.digits == 0 then 0 else if e > 254 then infinity(false) else bits
+  if n.minus then plus | 0x80000000 else plus
+
+# Each of these gives a number to `close`, or if the first value is true, the second value as the result.
+type Answer = (bool, i32, Loose)
+
+none = Loose(false, 0, 0)
+is(n) = (true, n, none)
+of(n) = (false, 0, n)
+
+export add : (i32, i32) -> Answer
+add(a, b) =
+  if is_nan(a) or is_nan(b) or (is_infinite(a) and is_infinite(b) and a != b) then is(nan)
+  else if is_infinite(a) then is(a)
+  else if is_infinite(b) then is(b)
+  else if is_zero(a) and is_zero(b) then is(a & b)
+  else
+    p = open(a)
+    q = open(b)
+    turned = p.power < q.power
+    big = if turned then q else p
+    small = if turned then p else q
+    x = big.digits << 35
+    y = right(small.digits << 35, big.power - small.power)
+    sum = signed(big.minus, x) + signed(small.minus, y)
+    of(Loose(sum < 0, big.power - 35, abs(sum)))
+
+signed(minus, n) = if minus then -n else n
+
+export multiply : (i32, i32) -> Answer
+multiply(a, b) =
+  minus = a ^ b < 0
+  if is_nan(a) or is_nan(b) then is(nan)
+  else if is_infinite(a) or is_infinite(b) then is(if is_zero(a) or is_zero(b) then nan else infinity(minus))
+  else
+    p = open(a)
+    q = open(b)
+    of(Loose(minus, p.power + q.power, p.digits * q.digits))
+
+# Dividing and taking a root give one digit in each tick. Both start with `long`, and `longer` is the next tick.
+type Long = Long(rest : i32, result : i32)
+
+export long : Long
+long = Long(0, 0)
+
+# So many ticks, and then one more for `divided` or `root`
+export divides : i32
+divides = 27
+export roots : i32
+roots = 26
+
+export divide_more : (Long, i32, i32, i32) -> Long
+divide_more(l, tick, a, b) =
+  by = i32(full(open(b)).digits)
+  rest = if tick == 0 then i32(full(open(a)).digits) else l.rest
+  fits = rest >= by
+  Long((if fits then rest - by else rest) << 1, (l.result << 1) | (if fits then 1 else 0))
+
+export divided : (Long, i32, i32) -> Answer
+divided(l, a, b) =
+  minus = a ^ b < 0
+  if is_nan(a) or is_nan(b) or (is_infinite(a) and is_infinite(b)) or (is_zero(a) and is_zero(b)) then is(nan)
+  else if is_infinite(a) or is_zero(b) then is(infinity(minus))
+  else if is_infinite(b) then is(if minus then 0x80000000 else 0)
+  else
+    power = full(open(a)).power - full(open(b)).power - 27
+    of(Loose(minus, power, finished(l)))
+
+finished(l) = (i64(l.result) << 1) | (if l.rest == 0 then 0 else 1)
+
+# The number with 51 or 52 digits, so that its power is even
+even(a) =
+  n = full(open(a))
+  by = 27 + (n.power + 1 & 1)
+  Loose(false, n.power - by, n.digits << i64(by))
+
+export root_more : (Long, i32, i32) -> Long
+root_more(l, tick, a) =
+  two = i32(even(a).digits >>> i64((25 - tick) * 2)) & 3
+  rest = (l.rest << 2) | two
+  try = (l.result << 2) | 1
+  if rest >= try then Long(rest - try, (l.result << 1) | 1) else Long(rest, l.result << 1)
+
+export root : (Long, i32) -> Answer
+root(l, a) =
+  if is_zero(a) then is(a)
+  else if is_nan(a) or a < 0 then is(nan)
+  else if is_infinite(a) then is(a)
+  else of(Loose(false, (even(a).power >> 1) - 1, finished(l)))
+
+# Whole numbers. `how` is 0 for the next one below, 1 for the next one above, 2 for the one nearer to 0, and 3 for the nearest.
+export whole : (i32, i32) -> Answer
+whole(how, a) =
+  if is_nan(a) then is(nan)
+  else if size(a) >= 0x4b000000 then is(a)
+  else
+    n = open(a)
+    by = i64(min(-n.power, 25))
+    kept = n.digits >>> by
+    rest = n.digits - (kept << by)
+    half = 1 << (by - 1)
+    up = (match how
+      0 -> n.minus and rest != 0
+      1 -> not n.minus and rest != 0
+      2 -> false
+      _ -> rest > half or (rest == half and kept & 1 == 1))
+    of(Loose(n.minus, 0, if up then kept + 1 else kept))
+
+export from_int : i32 -> Answer
+from_int(n) = of(Loose(n < 0, 0, abs(i64(n))))
+
+# Without what is after the point. Numbers that are too large become the largest `i32` with their sign.
+export to_int : i32 -> i32
+to_int(a) =
+  n = open(a)
+  if is_nan(a) then 0
+  else if size(a) >= 0x4f000000 then (if n.minus then 0x80000000 else 0x7fffffff)
+  else
+    kept = i32(if n.power >= 0 then n.digits << i64(n.power) else if n.power < -31 then 0 else n.digits >>> i64(-n.power))
+    if n.minus then -kept else kept
+
+# Whole numbers in the same order as the numbers, but for the two zeros
+key(n) = if n < 0 then n ^ 0x7fffffff else n
+
+export least : (i32, i32) -> i32
+least(a, b) = if is_nan(a) or is_nan(b) then nan else if key(a) < key(b) then a else b
+
+export most : (i32, i32) -> i32
+most(a, b) = if is_nan(a) or is_nan(b) then nan else if key(a) < key(b) then b else a
+
+export equal : (i32, i32) -> bool
+equal(a, b) = not is_nan(a) and not is_nan(b) and (a == b or (is_zero(a) and is_zero(b)))
+
+export below : (i32, i32) -> bool
+below(a, b) = not is_nan(a) and not is_nan(b) and key(a) < key(b) and not (is_zero(a) and is_zero(b))

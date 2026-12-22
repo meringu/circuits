@@ -1,0 +1,20 @@
+# Waves that move. The third value of the job is the time in seconds.
+
+import "sine.muru"
+
+host value : i32 -> f32 from "job"
+
+export pixel : (i32, i32) -> i32
+pixel(x, y) =
+  t = value(2)
+  u = f32(x) / 640
+  v = f32(y) / 640
+  a = sine.of(u * 9 + t)
+  b = sine.of(v * 7 - t * 1.3)
+  c = sine.of((u + v) * 6 + t * 0.7)
+  d = sine.of(sqrt((u - 0.5) * (u - 0.5) + (v - 0.375) * (v - 0.375)) * 18 - t * 2)
+  hue = (a + b + c + d) * 0.6
+  (part(hue) << 16) | (part(hue + 2.1) << 8) | part(hue + 4.2)
+
+# How much of one of the three colours there is, from 0 to 255
+part(angle) = i32(sine.of(angle) * 110 + 135)

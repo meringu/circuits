@@ -3,7 +3,7 @@
 use murulang::wasm::{ValTy, op};
 
 pub fn bits(ty: ValTy) -> u32 {
-    if ty == ValTy::I32 { 32 } else { 64 }
+    if matches!(ty, ValTy::I32 | ValTy::F32) { 32 } else { 64 }
 }
 
 pub fn mask(bits: u32) -> u64 {
@@ -25,6 +25,9 @@ pub fn known(code: u16) -> bool {
 /// `y` isn't used by instructions with one operand.
 pub fn work(code: u16, x: u64, y: u64) -> u64 {
     let info = op::info(code);
+    if info.operand == ValTy::F32 || info.result == ValTy::F32 {
+        return crate::graphics::compile::work(code, x as u32, y as u32) as u64;
+    }
     let w = bits(info.operand);
     let signed = |v: u64| if w == 32 { v as u32 as i32 as i64 } else { v as i64 };
     let (sx, sy) = (signed(x), signed(y));

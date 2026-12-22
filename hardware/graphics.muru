@@ -1,0 +1,16 @@
+# The graphics processor alone, with the memory and the kernel on the outside.
+
+import "graphics/core.muru"
+
+type Set = Set(on : bool, place : i32, data : i64)
+type In = In(answer : core.Answer, set : Set)
+type Out = Out(stores : core.Out, ask : core.Ask, tell : i64)
+
+export start : core.State
+start = core.begin
+
+export step : (core.State, In) -> (core.State, Out)
+step(s, in) =
+  place = in.set.place & 24
+  (next, stores) = core.step(s, in.answer)
+  (if in.set.on then core.set(next, place, in.set.data) else next, Out(stores, core.ask(s), core.tell(s, place)))

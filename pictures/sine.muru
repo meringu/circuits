@@ -1,0 +1,9 @@
+# The sine of an angle, wrong by at most 0.0012.
+
+export of : f32 -> f32
+of(x) =
+  # Which part of a turn it is, from -0.5 to 0.5
+  t = x * 0.15915494
+  p = t - round(t)
+  a = p * (8 - 16 * abs(p))
+  a * (0.775 + 0.225 * abs(a))
