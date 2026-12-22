@@ -301,9 +301,9 @@ leaves in the registers for the next group isn't the same as in the circuit, so 
 
 The circuit needs 58,497 ticks for 50 × 40 pixels of the first, so a full picture takes about 9 million.
 
-Yosys counts 1,934 lookup tables and 480 small memories for the screen on an ECP5, and 7,389 lookup tables and 4 multipliers for the
-arithmetic of one lane. For 8 lanes that is about 59,000, without the registers and the part that reads memory. An ECP5-85 has
-84,000. No FPGA has been tried.
+On an ECP5, Yosys counts 64,513 lookup tables, 32 multipliers and 1,792 small memories for the graphics processor, and 1,934
+lookup tables and 480 small memories for the screen. An ECP5-85 has 84,000 lookup tables, so the graphics processor doesn't fit
+next to the processor. No FPGA has been tried.
 
 ## Next
 
