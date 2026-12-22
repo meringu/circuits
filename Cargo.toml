@@ -1,0 +1,12 @@
+[package]
+name = "circuits"
+version = "1.0.0"
+edition = "2024"
+license = "MIT"
+description = "Hardware written in Murulang: simulate it, or turn it into Verilog"
+
+[dependencies]
+murulang = { git = "https://github.com/meringu/murulang", rev = "7c099ce33793cda4d899d31f7a5964b232569464" }
+
+[profile.dev]
+opt-level = 1

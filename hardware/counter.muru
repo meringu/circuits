@@ -1,0 +1,14 @@
+# Counts from 0 to 9 and starts again, while `on`.
+
+type State = State(count : i32)
+type In = In(on : bool)
+type Out = Out(last : bool)
+
+export start : State
+start = State(0)
+
+export step : (State, In) -> (State, Out)
+step(s, in) = (State(if in.on then next(s.count) else s.count), Out(s.count == 9))
+
+next(9) = 0
+next(n) = (n + 1) & 15

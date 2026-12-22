@@ -1,0 +1,63 @@
+# The arithmetic of a CPU, with 32 registers. Each tick takes two registers and stores the result in a third.
+
+type Op = Add | Sub | And | Or | Xor | Left | Right | RightSigned | Less | Zeros | Ones | Turn
+type State = State(count : i32)
+type In = In(op : i32, a : i32, b : i32, to : i32, value : i64, load : bool)
+type Write = Write(on : bool, to : i32, value : i64)
+type Out = Out(regs : Write, result : i64, narrow : i64, count : i32)
+
+host regs : i32 -> i64 from "memory"
+
+export start : State
+start = State(0)
+
+export step : (State, In) -> (State, Out)
+step(s, in) =
+  a = regs(in.a & 31)
+  b = regs(in.b & 31)
+  result = if in.load then in.value else alu(decode(in.op & 15), a, b)
+  narrow = i64(alu32(decode(in.op & 15), i32(a), i32(b)))
+  (State((s.count + 1) & 0xffff), Out(Write(true, in.to & 31, result), result, narrow, s.count))
+
+decode(0) = Add
+decode(1) = Sub
+decode(2) = And
+decode(3) = Or
+decode(4) = Xor
+decode(5) = Left
+decode(6) = Right
+decode(7) = RightSigned
+decode(8) = Less
+decode(9) = Zeros
+decode(10) = Ones
+decode(_) = Turn
+
+alu(op, a, b) =
+  match op
+    Add -> a + b
+    Sub -> a - b
+    And -> a & b
+    Or -> a | b
+    Xor -> a ^ b
+    Left -> a << b
+    Right -> a >>> b
+    RightSigned -> a >> b
+    Less -> if a < b then 1 else 0
+    Zeros -> leading_zeros(a)
+    Ones -> popcount(a) + trailing_zeros(b)
+    Turn -> rotate_left(a, b)
+
+alu32(op, a, b) =
+  match op
+    Add -> a + b
+    Sub -> a - b
+    And -> a & b
+    Or -> a | b
+    Xor -> a ^ b
+    Left -> a << b
+    Right -> a >>> b
+    RightSigned -> a >> b
+    Less -> if a < b then 1 else 0
+    Zeros -> leading_zeros(a)
+    Ones -> popcount(a) + trailing_zeros(b)
+    Turn -> rotate_right(a, b)

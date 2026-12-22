@@ -1,66 +1,35 @@
-[![Build Status](https://travis-ci.org/meringu/circuits.svg?branch=master)](https://travis-ci.org/meringu/circuits)
-[![Gem Version](https://badge.fury.io/rb/circuits.svg)](https://badge.fury.io/rb/circuits)
-[![Coverage Status](https://coveralls.io/repos/meringu/circuits/badge.svg?branch=master&service=github)](https://coveralls.io/github/meringu/circuits?branch=master)
-[![Code Climate](https://codeclimate.com/github/meringu/circuits/badges/gpa.svg)](https://codeclimate.com/github/meringu/circuits)
-[![Dependency Status](https://gemnasium.com/meringu/circuits.svg)](https://gemnasium.com/meringu/circuits)
-[![docs](http://inch-ci.org/github/meringu/circuits.svg?branch=master)](http://inch-ci.org/github/meringu/circuits)
-
 # Circuits
 
-Express logical circuits in code!
+Hardware written in [Murulang](https://murulang.henare.dev). The same source runs in a simulator and becomes Verilog, which
+the tools for FPGAs and chips read.
 
-## How it works
+```muru
+type State = State(count : i32)
+type In = In(on : bool)
+type Out = Out(last : bool)
 
-You define components in terms of other component's inputs and outputs. Every
-"tick" the components compute their next outputs. In between each "tick" the
-"tock" will update the outputs before the next tick
+export start : State
+start = State(0)
 
-## Installation
+export step : (State, In) -> (State, Out)
+step(s, in) = (State(if in.on then next(s.count) else s.count), Out(s.count == 9))
 
-Add this line to your application's Gemfile:
-
-```ruby
-gem 'circuits'
+next(9) = 0
+next(n) = (n + 1) & 15
 ```
 
-And then execute:
+`start` is what the circuit stores at the beginning. `step` is one tick of the clock: from what is stored and the inputs, it
+gives what to store next and the outputs. No line says how many wires a number needs. This counter gets 4, because its
+`& 15` leaves only 4 bits that can be other than 0.
 
-    $ bundle
-
-Or install it yourself as:
-
-    $ gem install circuits
-
-## Usage
-
-### Using a component
-
-```ruby
-and_gate = Circuits::Component::And.new
-# Set the inputs
-and_gate.a.set true
-and_gate.b.set false
-# Update the AND gate
-and_gate.tick # compute the next output from the inputs
-and_gate.tock # apply to the output after all components have "ticked"
-# Get the output
-and_gate.out.get # false
+```sh
+cargo run -- run hardware/counter.muru       # simulate it
+cargo run -- verilog hardware/counter.muru   # write it as Verilog
+cargo run -- size hardware/counter.muru      # operations, wires, bits of state
+cargo test                                   # needs Icarus Verilog (iverilog)
 ```
 
-### Linking components
+The goal is a computer that starts [MuruOS](https://muruos.henare.dev), with a processor that runs WebAssembly programs
+without an interpreter. [docs/design.md](docs/design.md) says how, and which parts exist.
 
-```ruby
-and_gate = Circuits::Component::And.new
-not_gate = Circuits::Component::Not.new
-not_gate.in.set and_gate.out
-```
-
-## Contributing
-
-1. Fork it ( https://github.com/meringu/circuits/fork )
-2. Create your feature branch (`git checkout -b my-new-feature`)
-3. Make your changes
-4. Run the tests (`bundle exec rake`)
-5. Bump the version ( http://semver.org/ )
-6. Push to the branch (`git push origin my-new-feature`)
-7. Create a new Pull Request
+The first version, from 2015, was a Ruby gem. It is in the history up to `d458865`.
