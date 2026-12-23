@@ -79,7 +79,7 @@ memory of an AMD FPGA has them.
 It runs 7 of the official tests, reads and writes 40,000 words with `door`, and compares a picture on the screen, with answers up to 64
 ticks late.
 
-MuruOS, in million ticks (2026-12-22).:
+MuruOS, in million ticks (2026-12-22):
 
 | | to the prompt | `ls /bin` again |
 |---|---|---|
