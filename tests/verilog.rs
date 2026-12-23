@@ -1,7 +1,10 @@
 //! Gives the same random inputs to the simulator and to the Verilog, which Icarus Verilog runs, and compares every
 //! output of every tick. Without `iverilog`, this fails.
 
-use circuits::{graphics::compile::compile, load, net::Net, open, run::Run, value::mask, verilog::verilog};
+use circuits::machine::{Machine, RAM};
+use circuits::{
+    graphics::compile::compile, load, net::Net, open, quick::Clock, run::Run, value::mask, verilog::verilog,
+};
 use std::path::Path;
 use std::process::Command;
 
@@ -156,4 +159,49 @@ fn a_picture_is_the_same_in_verilog() {
     let drawn = ram[PICTURE as usize..][..line as usize * 12].chunks(4).filter(|p| **p != [0; 4]).count();
     println!("{tick} ticks, {drawn} pixels");
     assert!((60..200).contains(&drawn), "{drawn} pixels");
+}
+
+/// Some of the official tests for RISC-V processors, on the Verilog of the processor. `tests/riscv.rs` runs all of them on the simulator.
+#[test]
+fn programs_are_the_same_in_verilog() {
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let net = open(&folder.join("hardware/processor.muru")).unwrap_or_else(|e| panic!("{e}"));
+    let input = |n: &str| net.inputs.iter().position(|i| i.name == n).unwrap();
+    let output = |n: &str| net.outputs.iter().position(|o| o.name == n).unwrap();
+    let [on, write, address, data, mask] = ["bus.on", "bus.write", "bus.address", "bus.data", "bus.mask"].map(output);
+    for (name, end) in
+        [("rv64ui-ld_st", 0x2000), ("rv64um-div", 0x1000), ("rv64ua-amoadd_d", 0x1000), ("rv64uc-rvc", 0x3000)]
+    {
+        let mut machine = Machine::quick(Clock::Instructions);
+        machine.load(&std::fs::read(folder.join("tests/riscv").join(name)).unwrap()).unwrap();
+        let mut ram = machine.part(0..0x1_0000).to_vec();
+        // What the processor asks depends only on its state, so this one is always a tick ahead to see it.
+        let mut ahead = Run::new(&net);
+        let (mut ticks, mut result) = (0, 0);
+        compare(&net, &mut |_| {
+            ticks += 1;
+            if result != 0 || ticks > 50_000 {
+                return None;
+            }
+            let mut inputs = vec![0; net.inputs.len()];
+            let before = (ahead.state.clone(), ahead.memories.clone());
+            let out = ahead.tick(&inputs);
+            (ahead.state, ahead.memories) = before;
+            if out[on] == 1 {
+                let at = (out[address] - RAM) as usize & !7;
+                let word = &mut ram[at..at + 8];
+                inputs[input("answer.ready")] = 1;
+                inputs[input("answer.data")] = u64::from_le_bytes(word.try_into().unwrap());
+                if out[write] == 1 {
+                    let bytes = out[data].to_le_bytes();
+                    (0..8).filter(|i| out[mask] >> i & 1 == 1).for_each(|i| word[i] = bytes[i]);
+                }
+                result = u32::from_le_bytes(ram[end..end + 4].try_into().unwrap());
+            }
+            ahead.tick(&inputs);
+            Some(inputs)
+        });
+        println!("{name}: {ticks} ticks");
+        assert_eq!(result, 1, "{name}");
+    }
 }

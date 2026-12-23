@@ -37,10 +37,10 @@ of its size is an error.
 
 - `tests/riscv.rs` runs the official tests in `tests/riscv`: 102 of 105 pass, and the file says why the other three are left out.
 - `hardware/processor.muru` is the processor without the computer. `tests/verilog.rs` compares it with its Verilog on random
-  inputs, which are seldom valid programs. No program has been run on the Verilog yet.
-- Without the WebAssembly mode, Yosys and nextpnr needed 10,400 lookup tables for it on an ECP5-85, and estimated 21 MHz. No
-  FPGA has been tried. With that mode Yosys counts 82,272 lookup tables and 16,448 small memories, so it no longer fits: the
-  cache and the 1024 items of the stack are read in the same tick, which the large memory blocks of an FPGA can't do.
+  inputs, which are seldom valid programs, and with four of the official tests.
+- Without the WebAssembly mode, Yosys and nextpnr needed 10,400 lookup tables for it on an ECP5-85, and estimated 21 MHz. With that
+  mode Yosys counts 82,272 lookup tables and 16,448 small memories on that chip, nearly all of it: the cache of prepared code and the
+  1024 items of the stack are read in the same tick, which the large memory blocks of an FPGA can't do.
 - The simulator does 13 million ticks in a second while the graphics processor has nothing to do (2026-12-22, one core of ub01,
   with other work on the machine).
 
@@ -64,15 +64,14 @@ computer for an FPGA.
 ### The computer for an FPGA
 
 `hardware/board.muru` has the processors, the screen and the clock of `computer.muru`, with another memory: AXI4 buses with 64 bits, as the
-memory of an AMD FPGA has them. No FPGA has been tried.
+memory of an AMD FPGA has them.
 
 - `hardware/memory/cache.muru` is a cache of 64 KB in front of it, for both processors, with lines of 128 bytes. What is in it takes as many
   ticks as in `computer.muru`. Every write also goes to the memory at once.
 - `hardware/memory/stream.muru` reads the lines of the screen from a second bus, and asks for up to 8 bursts of 128 bytes before the first
   one comes.
 - `bus` has the requests for devices, such as the serial port. A program outside of the FPGA gives the answer as `device`, at any later time.
-  With `door` it reads and writes the memory of the computer through the cache, as a disk or a network card has to. That program isn't
-  written yet.
+  With `door` it reads and writes the memory of the computer through the cache, as a disk or a network card has to.
 - A reset empties `cache.muru`, but not the code that the processor has prepared for programs. After a reset the FPGA has to be configured
   again.
 
@@ -341,12 +340,13 @@ The circuit needs 58,497 ticks for 50 × 40 pixels of the first, so a full pictu
 
 On an ECP5, Yosys counts 64,513 lookup tables, 32 multipliers and 1,792 small memories for the graphics processor, and 1,934
 lookup tables and 480 small memories for the screen. An ECP5-85 has 84,000 lookup tables, so the graphics processor doesn't fit
-next to the processor. No FPGA has been tried.
+next to the processor there.
 
-## Next
+## What isn't there
 
-1. **How programs reach the graphics processor.** The kernel of MuruOS uses the screen only for its console, and has no call that
-   starts a job or shows a picture of a program.
-
-Each module can have a second version that is only fast, as the computer has: graphics given to the graphics card, for example.
-Tests compare it with the circuit. In a browser, the modules of the fast version could go to the browser's own engine.
+- No FPGA has been tried, and the clock speed isn't known. For that, `board.muru` still needs the program outside that answers for the
+  devices, and a project for the tools of the FPGA's maker.
+- Programs can't use the graphics processor. The kernel of MuruOS uses the screen for its console, and has no call that starts a job or
+  shows a picture of a program.
+- There is one processor. MuruOS uses only one too.
+- Nothing is there for a mouse or for sound.

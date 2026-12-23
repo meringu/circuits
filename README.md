@@ -45,6 +45,9 @@ operations for 8 pixels at a time. What it draws is written in Murulang too: `pi
 
 `boot` and `start` don't simulate that circuit, but use a second version of it in Rust that does whole instructions. MuruOS is
 at its prompt in 0.2 seconds with it, and in about 5 with `--circuit hardware/computer.muru`. `--compare` runs both, and stops
-if a register differs after an instruction. [docs/design.md](docs/design.md) says how, and what is missing.
+if a register differs after an instruction. [docs/design.md](docs/design.md) says how, and what isn't there.
+
+`hardware/board.muru` is the same computer for an FPGA, with a cache and AXI buses to its memory. By the count of Yosys it takes 95,171 of
+the 117,120 lookup tables of AMD's KV260 board. It runs MuruOS in the simulator, and hasn't been tried on an FPGA.
 
 The first version, from 2015, was a Ruby gem. It is in the history up to `d458865`.
