@@ -15,7 +15,7 @@ smoltcp = { version = "0.14", default-features = false, features = [
     "std", "medium-ethernet", "proto-ipv4", "proto-dhcpv4", "socket-tcp", "auto-icmp-echo-reply",
 ] }
 wasm-encoder = "0.264"
-wasmtime = { version = "51", default-features = false, features = ["cranelift", "runtime", "std"] }
+wasmtime = { version = "52", default-features = false, features = ["cranelift", "runtime", "std"] }
 
 [dev-dependencies]
 smoltcp = { version = "0.14", default-features = false, features = ["socket-dhcpv4", "socket-udp"] }
